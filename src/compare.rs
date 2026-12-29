@@ -217,8 +217,12 @@ impl Git<'_> {
         let files = self.run(&["ls-files", "-z", "--", glob], Stdio::null())?;
         there.run(&["checkout-index", "--stdin", "-z"], self.input(&files)?)?;
         let check = ["check-ignore", "--stdin", "-z", "--no-index"];
-        let named = there.run(&check, self.input(&new)?)?;
-        let named: BTreeSet<_> = words(&named).collect();
+        // (a name that starts with ":" would be a pattern)
+        let paths: Vec<_> = words(&new).flat_map(|n| [b"./", n, b"\0"]).collect();
+        let named = there.run(&check, self.input(&paths.concat())?)?;
+        let named: BTreeSet<_> = (words(&named))
+            .filter_map(|n| n.strip_prefix(b"./"))
+            .collect();
         let new = words(&new).filter(|n| !named.contains(n));
         Ok(new.map(owned).collect())
     }
@@ -362,6 +366,18 @@ mod tests {
         let run = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(c.copy().join("b"), run).unwrap();
         assert_eq!(c.differing(&commit).unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn a_name_that_means_something_to_git_is_only_a_name() {
+        let c = Case::new();
+        c.write("a", "agent");
+        let commit = c.push();
+        for name in [":!ls", ":(top)x", "*", "-z", "built"] {
+            c.write(name, "x");
+        }
+        let want = ["*", "-z", ":!ls", ":(top)x"];
+        assert_eq!(c.differing(&commit).unwrap(), want);
     }
 
     #[test]
