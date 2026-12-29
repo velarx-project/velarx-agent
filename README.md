@@ -64,7 +64,7 @@ right `price.py` before you push.
 | It can reach any address | It reaches only the calls that you listed |
 | It changes your files | It changes a copy, until you `keep` it |
 | It pushes when it likes | A push that you allow waits, unless it only changes branches you gave the agent |
-| You test one version and another is pushed | While the files and the push wait, you are told when they differ |
+| The files that you look at are not those that it pushed | While both wait, you are told when they differ |
 | "What did it do last night?" | A run that ends normally leaves a signed receipt: its calls, its pushes, and the files that are new, changed or deleted |
 
 This is what you get by default; [docs/policy.md](docs/policy.md) has the choices that
@@ -95,9 +95,9 @@ its own branch, protect `main` and let CI check it.  A pull request decides what
 agent works on a copy by default, and does not get the keys of your policy.  You can use
 both.
 
-**Why not just Docker or Podman?**  A container keeps the agent in.  But an agent that
-needs a key must be given it, and a container does not by itself hold a push, or tell
-you that the push is not what you tested.  You can build that around any engine.  We use
+**Why not just Docker or Podman?**  A container keeps the agent in.  It does not by
+itself keep a key out of it, hold a push, or tell you that the push does not have the
+files that you looked at.  You can build that around any engine, with a proxy for the keys.  We use
 velarx because it can check each file of the image while it is used, where the file system
 has fs-verity.
 
