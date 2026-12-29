@@ -154,8 +154,17 @@ const UNSEEN: [&str; 5] = [
 ];
 
 pub fn write(f: &Facts) -> Res<PathBuf> {
-    let info: Value =
-        serde_json::from_slice(f.inspect).map_err(|_| "the sandbox did not start: no receipt")?;
+    let info: Value = match serde_json::from_slice(f.inspect) {
+        Ok(info) => info,
+        // (velarx's own errors: any other code is one of the command)
+        Err(_) if f.code == 125 => {
+            return Err(
+                "the sandbox may not have started: no receipt (velarx-agent held has what it left)"
+                    .into(),
+            );
+        }
+        Err(_) => Value::Null,
+    };
     let info = if info.is_array() { &info[0] } else { &info };
     let find = |names: &[&str]| {
         names

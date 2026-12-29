@@ -514,6 +514,41 @@ refused () {
     check "the next run starts" 0 "$status"
 }
 
+@test "a sandbox that velarx tells nothing of is not said not to have started" {
+    local w p id code
+    for code in 0 125; do
+        w=$(workspace); p=$(policy "$w"); sed -i '/^in_place/d' "$p"
+        mv "$BIN/velarx" "$BIN/velarx.real"
+        printf '%s\n' '#!/bin/bash' 'case " $* " in *" container inspect "*) exit 1;; esac' \
+            'exec -a "$0" "$0.real" "$@"' > "$BIN/velarx"
+        chmod 755 "$BIN/velarx"
+        agent "$p" sh -c "echo ran > marker; exit $code"
+        mv "$BIN/velarx.real" "$BIN/velarx"
+        check "$code: the exit code" $code "$status"
+        if [ $code = 0 ]; then
+            check_match "the user is told what waits" "files that wait for you" "$output"
+            check "and the receipt says what is not known" "None unknown" "$(receipt 'str(r["runtime"]) + " " + r["files"][:7]')"
+        else
+            # (velarx says 125 too when it cannot start one)
+            check_match "$code: nothing is said for sure" "may not have started: no receipt" "$output"
+            # (the next run waits until this one is removed)
+            agent "$(policy "$(workspace)")" true
+        fi
+        waiting held
+        id=$(sed -n "s#^\([0-9a-f]*\)/files.*$w.*#\1#p" <<< "$output")
+        waiting keep "$id"
+        check "$code: what it made can be kept" ran "$(cat "$w/marker")"
+    done
+}
+
+@test "a sandbox that does not start has no receipt" {
+    local p; p=$(policy "$(workspace)")
+    sed -i 's/^image = .*/image = "localhost\/none@sha256:'"$(printf '0%.0s' {1..64})"'"/' "$p"
+    agent "$p" true
+    check "it is an error of velarx" 125 "$status"
+    check "with no receipt" 0 "$(grep -c "velarx-agent: receipt" <<< "$output")"
+}
+
 @test "a sandbox whose engine is killed has no receipt and leaves no trap" {
     local w p first; w=$(workspace); p=$(policy "$w")
     "${AGENT[@]}" "$p" -- sh -c 'cp /bin/true su; chmod 6755 su; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 600' > "$WORKDIR/first.log" 2>&1 3>&- &
