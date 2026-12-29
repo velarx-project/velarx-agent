@@ -540,7 +540,10 @@ impl Kept {
             stage: format!("{STAGE}{}", receipt::random_id()?),
             opened: closed(&now, &todo),
         };
-        work.opened.extend(began.unwrap_or_default().opened);
+        // (another mode than OPEN is one that the user gave it since, or its own)
+        let left = began.unwrap_or_default().opened.into_iter();
+        work.opened
+            .extend(left.filter(|(name, _)| now.get(name).is_some_and(|is| is == OPEN)));
         let text = serde_json::to_vec(&work).map_err(|e| e.to_string())?;
         write_whole(&mark, &text).map_err(|e| format!("{}: {e}", mark.display()))?;
         // (in the workspace: from there each file gets to its place in one step)
@@ -1232,6 +1235,23 @@ mod tests {
         assert_eq!(c.work.join("dir").metadata().unwrap().mode() & 0o777, 0o555);
         set(&c.work.join("dir"), 0o755);
         set(&c.copy.join("dir"), 0o755);
+    }
+
+    #[test]
+    fn a_mode_that_the_user_gave_after_a_keep_was_stopped_stays() {
+        let c = case();
+        let set = |p: &Path, m| std::fs::set_permissions(p, Permissions::from_mode(m)).unwrap();
+        std::fs::write(c.copy.join("dir/new"), "x").unwrap();
+        let began = Began {
+            stage: ".velarx-agent-ab".into(),
+            opened: [("/dir".into(), "directory mode 0555".into())].into(),
+        };
+        let mark = c.home.join("applying.json");
+        write_whole(&mark, &serde_json::to_vec(&began).unwrap()).unwrap();
+        set(&c.work.join("dir"), 0o750);
+        c.keep().unwrap();
+        assert_eq!(c.read("dir/new"), "x");
+        assert_eq!(c.work.join("dir").metadata().unwrap().mode() & 0o777, 0o750);
     }
 
     #[test]
