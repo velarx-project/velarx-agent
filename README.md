@@ -2,8 +2,9 @@
 # velarx-agent
 
 velarx-agent runs a coding agent in a sandbox on your own Linux machine, without
-root.  The agent works on a copy of your project and never gets the keys you name in
-its policy.  What it changed waits until you accept it, and so do its pushes.
+root.  The agent never gets the keys you name in its policy.  By default it works on a
+copy of your project.  What it changed waits until you accept it, and so does a push to
+any branch that you did not give it.
 
 It is built on [velarx](https://github.com/velarx-project/velarx), a container engine
 written in Rust.
@@ -22,7 +23,8 @@ read your keys, change your files and push before you have looked.
   the broker, adds the keys to the calls that your policy allows, and refuses all
   others.
 * **Your files stay yours.** The agent changes a copy.  `keep` brings its changes into
-  your project, or nothing at all if you changed one of the same files.
+  your project, or nothing at all if you changed one of the same files.  (Only with
+  `in_place = true` in the policy does it change the project itself.)
 * **A push waits for you.** Only branches that you gave to the agent (`agent/**`) go
   through at once.
 * **You see what you accept.** `held` tells you when the commit of a push does not have
@@ -30,8 +32,8 @@ read your keys, change your files and push before you have looked.
 * **A signed receipt.** A run that ends normally records its calls, its pushes and the
   files that are new, changed or deleted.
 
-Files and `git push` are all that waits: any other call that your policy allows is sent
-at once.
+The files of the copy and `git push` are all that waits: any other call that your policy
+allows is sent at once.
 
 ## Quick start
 
