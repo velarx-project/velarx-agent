@@ -16,17 +16,19 @@ the policy.
 ## The workspace
 
 The agent works in a copy.  `velarx-agent keep` brings what it changed into the
-workspace, through no link, and writes nothing if you changed any of it too.
+workspace, through no link, and writes nothing if you changed any of it too.  (It
+looks again right before it writes; what an editor saves in that very moment can
+still be lost.)
 Look at it first: a program, a build file or a git hook that the agent wrote runs
 as you once you use it.  Hooks and settings of git are named; others are not.
 
 A workspace is refused when it cannot be recorded in full, has a socket, a
 FIFO or a setuid file, or another file system is mounted in it; and when the
 receipts or velarx's own store is in it, or a secret file, a login of a registry,
-the policy, the key or gVisor.
+the policy, the key or gVisor, also as a hard link.
 
 With `in_place = true` the agent changes the workspace itself.  It is then
-refused also when another such run uses it, when a file in it is a hard link to
+refused also when another run uses it, or a copy of it, when a file in it is a hard link to
 one outside (as `uv` and `pnpm` make them: a copy can stay), and when other users
 can enter it, unless its file system is mounted `nosuid`.
 

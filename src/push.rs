@@ -16,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -59,6 +60,10 @@ impl Change {
 pub struct List {
     pub changes: Vec<Change>,
     capabilities: Vec<String>,
+    /// What else the push asks of the server.
+    options: Vec<String>,
+    /// All refs are read, and options follow.
+    listed: bool,
     /// All that came so far, also what is after the list.
     read: Vec<u8>,
     at: usize,
@@ -107,11 +112,19 @@ impl List {
                 return Err("the push has too many refs");
             }
             self.at += size;
-            if size == 4 {
+            if size == 4 && (self.listed || !self.can("push-options")) {
                 return Ok(true);
+            }
+            if size == 4 {
+                self.listed = true;
+                continue;
             }
             let text = std::str::from_utf8(content).map_err(|_| UNREADABLE)?;
             let text = text.strip_suffix('\n').unwrap_or(text);
+            if self.listed {
+                self.options.push(text.into());
+                continue;
+            }
             if let Some(id) = text.strip_prefix("shallow ") {
                 if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(UNREADABLE);
@@ -253,6 +266,7 @@ struct Waiting {
     uri: String,
     headers: Vec<(String, String)>,
     changes: Vec<Change>,
+    options: Vec<String>,
     side_band: bool,
     sha256: String,
 }
@@ -267,7 +281,7 @@ pub struct Target<'a> {
 /// Where the pushes of one run wait.
 pub struct Shelf {
     dir: PathBuf,
-    used: AtomicUsize,
+    used: Arc<AtomicUsize>,
 }
 
 /// (removed again unless all of it is there)
@@ -275,6 +289,33 @@ struct Part(PathBuf);
 impl Drop for Part {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What a push takes of the room, given back unless it is saved.
+struct Room {
+    used: Arc<AtomicUsize>,
+    size: usize,
+}
+
+impl Room {
+    fn take(&mut self, size: usize) -> Result<(), &'static str> {
+        self.size += size;
+        if self.used.fetch_add(size, Ordering::Relaxed) + size > HELD {
+            return Err("the pushes that wait take too much room");
+        }
+        Ok(())
+    }
+
+    /// What it was taken for is saved.
+    fn stays(mut self) {
+        self.size = 0;
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -290,18 +331,12 @@ impl Shelf {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            used: AtomicUsize::new(0),
+            used: Arc::default(),
         }
-    }
-
-    fn take(&self, size: usize) -> Result<(), &'static str> {
-        if self.used.fetch_add(size, Ordering::Relaxed) + size > HELD {
-            return Err("the pushes that wait take too much room");
-        }
-        Ok(())
     }
 
     /// Save a push as number `call`, once `record` has its hash: the answer.
+    /// (The disk can be slow, and all runs have one broker.)
     pub async fn hold(
         &self,
         call: u64,
@@ -312,18 +347,35 @@ impl Shelf {
     ) -> Result<Vec<u8>, &'static str> {
         const FAILED: &str = "the push cannot be saved";
         let answer = (list.answer()).ok_or("the push waits for no answer: it cannot be held")?;
-        self.take(list.read.len())?;
-        crate::private_dir(&self.dir).map_err(|_| FAILED)?;
-        let part = Part(self.dir.join(format!("{call}.part")));
-        let mut file = new_file(&part.0).map_err(|_| FAILED)?;
+        let mut room = Room {
+            used: self.used.clone(),
+            size: 0,
+        };
+        room.take(list.read.len())?;
         let mut hash = Sha256::new_with_prefix(&list.read);
-        file.write_all(&list.read).map_err(|_| FAILED)?;
+        let (dir, start) = (self.dir.clone(), list.read.clone());
+        let begun = broker::blocking(move || {
+            let part = Part(dir.join(format!("{call}.part")));
+            let new = || {
+                crate::private_dir(&dir).map_err(std::io::Error::other)?;
+                new_file(&part.0)
+            };
+            // (`keep` and `discard` remove the directory with the last push)
+            let mut file = new().or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => new(),
+                _ => Err(e),
+            })?;
+            file.write_all(&start)?;
+            Ok((part, file))
+        });
+        let (part, mut file) = begun.await.map_err(|_| FAILED)?;
         while let Some(frame) = rest.frame().await {
             let frame = frame.map_err(|_| "the push is not complete")?;
             let data = frame.into_data().unwrap_or_default();
-            self.take(data.len())?;
+            room.take(data.len())?;
             hash.update(&data);
-            file.write_all(&data).map_err(|_| FAILED)?;
+            let written = broker::blocking(move || file.write_all(&data).map(|()| file));
+            file = written.await.map_err(|_| FAILED)?;
         }
         let sha256 = hex::encode(hash.finalize());
         let waiting = Waiting {
@@ -333,20 +385,47 @@ impl Shelf {
                 .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.into())))
                 .collect(),
             changes: list.changes.clone(),
+            options: list.options.clone(),
             side_band: list.can("side-band-64k"),
             sha256,
         };
         let text = serde_json::to_vec(&waiting).map_err(|_| FAILED)?;
-        self.take(EACH.max(text.len()))?;
+        room.take(EACH.max(text.len()))?;
         let about = Part(self.dir.join(format!("{call}.about")));
-        (new_file(&about.0).and_then(|mut f| f.write_all(&text))).map_err(|_| FAILED)?;
+        let path = about.0.clone();
+        let synced = broker::blocking(move || {
+            let mut f = new_file(&path)?;
+            f.write_all(&text)?;
+            f.sync_all()?;
+            file.sync_all()
+        });
+        synced.await.map_err(|_| FAILED)?;
         if !record(&waiting.sha256) {
             return Err("the record cannot be written, or is full");
         }
-        std::fs::rename(&part.0, self.dir.join(format!("{call}.push")))
-            // (last: a push is there when this file is)
-            .and_then(|()| std::fs::rename(&about.0, self.dir.join(format!("{call}.json"))))
-            .map_err(|_| FAILED)?;
+        let dir = self.dir.clone();
+        let saved = broker::blocking(move || {
+            let (push, json) = (format!("{call}.push"), format!("{call}.json"));
+            let (push, json) = (dir.join(push), dir.join(json));
+            let all = || -> std::io::Result<()> {
+                std::fs::rename(&part.0, &push)?;
+                // (last: a push is there when this file is)
+                std::fs::rename(&about.0, &json)?;
+                for dir in [Some(dir.as_path()), dir.parent()].into_iter().flatten() {
+                    std::fs::File::open(dir)?.sync_all()?;
+                }
+                Ok(())
+            };
+            all().inspect_err(|_| {
+                for file in [&json, &push] {
+                    let _ = std::fs::remove_file(file);
+                }
+            })?;
+            // (also when the agent does not wait for the answer)
+            room.stays();
+            Ok(())
+        });
+        saved.await.map_err(|_| FAILED)?;
         Ok(answer)
     }
 }
@@ -362,6 +441,11 @@ pub fn shelf(id: &str) -> Res<PathBuf> {
 /// Whether pushes of the run `id` wait.
 pub fn waits(id: &str) -> Res<bool> {
     Ok(count(id)? > 0)
+}
+
+/// The lock of the one who sends or removes the pushes that `name` names.
+fn lock(name: &str) -> Res<Option<std::fs::File>> {
+    files::lock(&shelf(name.split('/').next().unwrap_or(name))?)
 }
 
 /// The pushes of one run, or one of them, as the user names them: `ID` or `ID/N`.
@@ -421,7 +505,11 @@ fn told(push: &Waiting) -> String {
             false => format!("{:?} to {}", c.name, c.new),
         })
         .collect();
-    format!("{:?}: {}", push.uri, refs.join(", "))
+    let options = match push.options.is_empty() {
+        true => String::new(),
+        false => format!(", with the options {:?}", push.options),
+    };
+    format!("{:?}: {}{options}", push.uri, refs.join(", "))
 }
 
 /// Where the pack of a saved push begins.
@@ -524,8 +612,9 @@ pub fn list(only: Option<&str>) -> Res<String> {
     Ok(out)
 }
 
-/// Whether the server says that it changed each ref, or why not.
-fn accepted(answer: &[u8], push: &Waiting) -> Res<()> {
+/// Whether the server says that it changed each ref, or why not (without the
+/// secret, if that is in its words).
+fn accepted(answer: &[u8], push: &Waiting, secret: Option<&str>) -> Res<()> {
     let unreadable = "the server's answer cannot be read: look there before you send it again";
     let packets = |mut data: &[u8]| -> Res<Vec<Vec<u8>>> {
         let mut out = Vec::new();
@@ -548,7 +637,11 @@ fn accepted(answer: &[u8], push: &Waiting) -> Res<()> {
     };
     let lines: Vec<_> = report
         .iter()
-        .map(|l| String::from_utf8_lossy(l).trim_end().to_string())
+        .map(|l| {
+            let l = String::from_utf8_lossy(l);
+            let l = l.strip_suffix('\n').unwrap_or(&l);
+            secret.map_or(l.to_string(), |s| l.replace(s, "[the secret]"))
+        })
         .collect();
     if lines.first().is_none_or(|l| l != "unpack ok") {
         return Err(format!("the server did not take it: {:?}", lines.first()));
@@ -580,6 +673,7 @@ fn fuzz_waiting(changes: Vec<Change>, side_band: bool) -> Waiting {
         uri: String::new(),
         headers: Vec::new(),
         changes,
+        options: Vec::new(),
         side_band,
         sha256: String::new(),
     }
@@ -605,11 +699,12 @@ pub fn fuzz_push(data: &[u8]) {
         return;
     }
     assert_eq!((list.at, &list.changes), (one.at, &one.changes));
+    assert_eq!(list.options, one.options);
     let agents = |c: &Change| c.name == "refs/heads/fix" || c.name.starts_with("refs/heads/agent/");
     assert!(!list.passes(&fuzz_service()) || list.changes.iter().all(agents));
     if let Some(answer) = list.answer().filter(|_| !list.changes.is_empty()) {
         let push = fuzz_waiting(list.changes.clone(), list.can("side-band-64k"));
-        let why = accepted(&answer, &push).unwrap_err();
+        let why = accepted(&answer, &push, None).unwrap_err();
         assert!(why.contains(WAITS), "{why}");
     }
 }
@@ -641,7 +736,7 @@ pub fn fuzz_answer(data: &[u8]) {
         old: "1".repeat(40),
         new: "2".repeat(40),
     };
-    if accepted(data, &fuzz_waiting(vec![change], side_band)).is_ok() {
+    if accepted(data, &fuzz_waiting(vec![change], side_band), None).is_ok() {
         let report = if side_band {
             first_band(data)
         } else {
@@ -649,6 +744,27 @@ pub fn fuzz_answer(data: &[u8]) {
         };
         let says = |words: &[u8]| report.windows(words.len()).any(|w| w == words);
         assert!(says(b"unpack ok") && says(b"ok refs/heads/main"));
+    }
+}
+
+/// All of an answer, of which something new comes within each `limit`.
+async fn whole<B: hyper::body::Body<Data = Bytes> + Unpin>(
+    mut body: B,
+    limit: Duration,
+) -> Res<Vec<u8>>
+where
+    B::Error: std::fmt::Display,
+{
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout(limit, body.frame()).await {
+            Err(_) => return Err("nothing more comes".into()),
+            Ok(None) => return Ok(out),
+            Ok(Some(frame)) => {
+                let frame = frame.map_err(|e| e.to_string())?;
+                out.extend(frame.into_data().unwrap_or_default());
+            }
+        }
     }
 }
 
@@ -663,36 +779,64 @@ async fn send(push: &Waiting, body: Vec<u8>) -> Res<()> {
     }
     let body: Body = Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed();
     let mut request = request.body(body).map_err(|e| e.to_string())?;
-    if let Some((name, value, _)) = open.secret {
+    let mut secret = None;
+    if let Some((name, value, text)) = open.secret {
         request.headers_mut().insert(name, value);
+        secret = String::from_utf8(text).ok();
     }
-    let answer = async {
-        let answer = broker::client().request(request).await;
-        let answer = answer.map_err(|e| format!("the service does not answer: {e}"))?;
-        let status = answer.status();
-        if !status.is_success() {
-            return Err(format!("the service says {status}"));
-        }
-        let all = answer.into_body().collect().await;
-        Ok(all.map_err(|e| e.to_string())?.to_bytes())
-    };
+    const LOOK: &str = "it may have been sent: look at the server before you send it again";
     let limit = Duration::from_secs(push.service.timeout);
-    let answer = tokio::time::timeout(limit, answer)
-        .await
-        .map_err(|_| "no answer in time: look at the server before you send it again")??;
-    accepted(&answer, push)
+    let answer = match tokio::time::timeout(limit, broker::client().request(request)).await {
+        Err(_) => return Err(format!("no answer in time: {LOOK}")),
+        Ok(Err(e)) if e.is_connect() => return Err(format!("the service is not reached: {e}")),
+        Ok(Err(e)) => return Err(format!("the service does not answer: {e}: {LOOK}")),
+        Ok(Ok(answer)) => answer,
+    };
+    let status = answer.status();
+    if status.is_server_error() {
+        return Err(format!("the service says {status}: {LOOK}"));
+    }
+    if !status.is_success() {
+        return Err(format!("the service says {status}"));
+    }
+    let all = whole(answer.into_body(), limit).await;
+    let all = all.map_err(|e| format!("the answer is not complete: {e}: {LOOK}"))?;
+    accepted(&all, push, secret.as_deref())
 }
 
-/// Whether `later` does all that `push` would: its refs too, from the same start.
+/// Whether `later` does all that `push` would: its refs too, from the same start,
+/// and its options.
 /// (git does not count a push that waits, so the next one has it in it.)
 fn replaces(later: &Waiting, push: &Waiting) -> bool {
+    covers(later, push) && (push.options.iter()).all(|o| later.options.contains(o))
+}
+
+/// The same without the options.
+fn covers(later: &Waiting, push: &Waiting) -> bool {
     let has = |c: &Change| (later.changes.iter()).any(|l| l.name == c.name && l.old == c.old);
     later.uri == push.uri && push.changes.iter().all(has)
 }
 
+/// The first two of which the server would take only one, and that ask for different
+/// things.
+fn either(pushes: &[(PathBuf, Waiting)]) -> Option<[&PathBuf; 2]> {
+    pushes.iter().enumerate().find_map(|(i, (path, push))| {
+        let later = &pushes[i + 1..];
+        let (other, _) = later.iter().find(|(_, l)| covers(l, push))?;
+        (!later.iter().any(|(_, l)| replaces(l, push))).then_some([path, other])
+    })
+}
+
 /// Send the pushes that `name` names, in order, up to the first that fails.
 pub fn keep(name: &str) -> Res<()> {
+    let _lock = lock(name)?;
     let mut pushes = named(name)?;
+    if let Some(two) = either(&pushes) {
+        let [one, other] = two.map(|p| p.file_stem().unwrap_or_default().display().to_string());
+        return Err(format!(
+            "{one} and {other} change the same with other options: nothing was sent, name one ({name}/{other})"
+        ));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -726,6 +870,7 @@ pub fn keep(name: &str) -> Res<()> {
 
 /// Forget the pushes that `name` names.
 pub fn discard(name: &str) -> Res<()> {
+    let _lock = lock(name)?;
     for (about, push) in named(name)? {
         remove(&about).map_err(|e| format!("{}: {e}", about.display()))?;
         println!("discarded {}", told(&push));
@@ -750,7 +895,11 @@ mod tests {
             let words = if i == 0 { words } else { "" };
             out += &packet(&format!("{A} {B} {name}{words}"));
         }
-        out + "0000PACK"
+        let options = match words.contains("push-options") {
+            true => packet("merge\n") + "0000",
+            false => String::new(),
+        };
+        out + "0000" + &options + "PACK"
     }
 
     fn list(data: &str) -> Result<List, &'static str> {
@@ -857,10 +1006,11 @@ mod tests {
                 uri: String::new(),
                 headers: vec![],
                 changes: list.changes.clone(),
+                options: vec![],
                 side_band,
                 sha256: String::new(),
             };
-            let said = accepted(&list.answer().unwrap(), &waiting).unwrap_err();
+            let said = accepted(&list.answer().unwrap(), &waiting, None).unwrap_err();
             assert!(said.contains(WAITS), "{said}");
         }
         let silent = list(&push(&["refs/heads/main"], "")).unwrap();
@@ -876,12 +1026,13 @@ mod tests {
             changes: list(&push(&["refs/heads/a", "refs/heads/b"], ""))
                 .unwrap()
                 .changes,
+            options: vec![],
             side_band: false,
             sha256: String::new(),
         };
         let says = |lines: &[&str]| {
             let text: String = lines.iter().map(|l| packet(l)).collect();
-            accepted((text + "0000").as_bytes(), &waiting).is_ok()
+            accepted((text + "0000").as_bytes(), &waiting, None).is_ok()
         };
         assert!(says(&[
             "unpack ok\n",
@@ -891,7 +1042,7 @@ mod tests {
         assert!(!says(&["unpack ok\n", "ok refs/heads/a\n"]));
         let half =
             packet("unpack ok\n") + &packet("ok refs/heads/a\n") + &packet("ng refs/heads/b old\n");
-        let said = accepted((half + "0000").as_bytes(), &waiting).unwrap_err();
+        let said = accepted((half + "0000").as_bytes(), &waiting, None).unwrap_err();
         assert!(said.contains("took [\"refs/heads/a\"]"), "{said}");
         assert!(!says(&[
             "unpack ok\n",
@@ -904,7 +1055,15 @@ mod tests {
             "ok refs/heads/b\n"
         ]));
         assert!(!says(&[]));
-        assert!(accepted(b"<html>", &waiting).is_err());
+        assert!(accepted(b"<html>", &waiting, None).is_err());
+        let leak = packet("unpack no tok-1 here\n") + "0000";
+        let said = accepted(leak.as_bytes(), &waiting, Some("tok-1")).unwrap_err();
+        assert!(said.contains("no [the secret] here"), "{said}");
+        // (a space to Unicode, and a part of the name to git)
+        let odd = list(&push(&["refs/heads/a\u{a0}"], "")).unwrap();
+        let odd = fuzz_waiting(odd.changes, false);
+        let taken = packet("unpack ok\n") + &packet("ok refs/heads/a\u{a0}\n") + "0000";
+        accepted(taken.as_bytes(), &odd, None).unwrap();
     }
 
     #[test]
@@ -915,6 +1074,10 @@ mod tests {
         std::fs::write(&file, data.clone() + "0000 more of the pack").unwrap();
         let at = pack_at(&file).unwrap() as usize;
         assert_eq!(&data[at..], "PACK");
+        let options = push(&["refs/heads/a"], "\0 push-options");
+        std::fs::write(&file, &options).unwrap();
+        assert_eq!(&options[pack_at(&file).unwrap() as usize..], "PACK");
+        assert_eq!(list(&options).unwrap().options, ["merge"]);
         std::fs::write(&file, &data[..at - 4]).unwrap();
         assert!(pack_at(&file).is_err());
     }
@@ -926,6 +1089,7 @@ mod tests {
             uri: String::new(),
             headers: vec![],
             changes: list(&push(refs, "")).unwrap().changes,
+            options: vec![],
             side_band: false,
             sha256: String::new(),
         };
@@ -936,6 +1100,77 @@ mod tests {
         let mut next = waiting(&[a]);
         next.changes[0].old = B.into();
         assert!(!replaces(&next, &waiting(&[a])));
+        let mut merges = waiting(&[a]);
+        merges.options = vec!["merge".into()];
+        assert!(!replaces(&waiting(&[a]), &merges), "nobody would merge");
+        assert!(replaces(&merges, &waiting(&[a])));
+        let all = |l: &[&Waiting]| -> Vec<(PathBuf, Waiting)> {
+            let copy = |w: &Waiting| serde_json::from_slice(&serde_json::to_vec(w).unwrap());
+            (l.iter().enumerate())
+                .map(|(i, w)| (format!("{i}.json").into(), copy(w).unwrap()))
+                .collect()
+        };
+        let plain = waiting(&[a]);
+        let two = all(&[&merges, &plain]);
+        assert_eq!(either(&two), Some([&two[0].0, &two[1].0]));
+        for good in [
+            all(&[&plain, &merges]),
+            all(&[&merges, &plain, &merges]),
+            all(&[&merges]),
+        ] {
+            assert_eq!(either(&good), None);
+        }
+        assert!(told(&merges).ends_with("with the options [\"merge\"]"));
+    }
+
+    #[test]
+    fn a_push_that_is_not_saved_takes_no_room() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let room = || Room {
+            used: used.clone(),
+            size: 0,
+        };
+        let mut one = room();
+        one.take(HELD).unwrap();
+        assert!(room().take(1).is_err());
+        assert_eq!(used.load(Ordering::Relaxed), HELD);
+        drop(one);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        let mut one = room();
+        one.take(HELD).unwrap();
+        one.stays();
+        assert_eq!(used.load(Ordering::Relaxed), HELD);
+    }
+
+    #[test]
+    fn an_answer_that_stops_is_not_waited_for() {
+        struct Stops(Option<Bytes>);
+        impl hyper::body::Body for Stops {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context,
+            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                match self.0.take() {
+                    Some(data) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data)))),
+                    None => std::task::Poll::Pending,
+                }
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let limit = Duration::from_secs(600);
+            let all = whole(Full::new(Bytes::from("ok")), limit).await;
+            assert_eq!(all.unwrap(), b"ok");
+            let stops = Stops(Some(Bytes::from("ok")));
+            assert!(whole(stops, limit).await.is_err());
+        });
     }
 
     #[test]

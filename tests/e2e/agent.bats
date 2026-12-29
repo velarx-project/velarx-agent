@@ -112,6 +112,16 @@ teardown_file () {
     check "the calls were made" 5 "$(grep -c "GET /leak/.* good" "$WORKDIR/service.log")"
 }
 
+@test "a service does not tell the secret of another" {
+    local p; p=$(policy "$(workspace)")
+    printf '[[service]]\nname = "open"\nupstream = "http://127.0.0.1:%s"\nallow = ["GET /told/*"]\n' "$PORT" >> "$p"
+    agent "$p" sh -c 'u=$VELARX_AGENT_URL/open/told; curl -s $u/other; curl -s -i $u/secret; echo end'
+    check_match "another answer comes" "^done$" "$output"
+    check_match "the agent goes on" "end" "$output"
+    check "the secret is nowhere" 0 "$(grep -c "$TOKEN" <<< "$output")"
+    check "the call was made" 1 "$(grep -c "GET /told/secret BAD" "$WORKDIR/service.log")"
+}
+
 @test "an answer does not show how much of a guess of the secret is right" {
     local text=some_text_before_it,_longer_than_the_secret_is right=${TOKEN:0:9} wrong w at said
     wrong=${right%?}$([ "${right: -1}" = 0 ] && echo 1 || echo 0)
@@ -238,6 +248,20 @@ at () { git -C "$WORKDIR/$1.git" rev-parse -q --verify "refs/$2"; }
 # waiting COMMAND [ID]: velarx-agent held, keep or discard
 waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 
+@test "of two pushes with other options the user names one" {
+    repository seven
+    local old id; old=$(at seven heads/main)
+    agent "$P" sh -c 'export HOME=/tmp; git push -o x origin HEAD:main; git push origin HEAD:main'
+    id=$(receipt 'r["id"]')
+    waiting keep "$id"
+    check "keep fails" 125 "$status"
+    check_match "and says what to do" "nothing was sent, name one" "$output"
+    check "nothing is sent" "$old" "$(at seven heads/main)"
+    waiting held
+    waiting keep "$(grep -v 'with the options' <<< "$output" | sed -n "s#^\($id/[0-9]*\)  .*#\1#p")"
+    check "one that is named is" "0 $NEW" "$status $(at seven heads/main)"
+}
+
 @test "a push to a branch of the agent goes through, another waits for the user" {
     repository one
     local old id; old=$(at one heads/main)
@@ -259,6 +283,7 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 
     waiting held
     check "all of it is listed" 3 "$(grep -c "^$id/" <<< "$output")"
+    check_match "with what else a push asks for" 'agent/c" to [0-9a-f]*, with the options ."x".' "$output"
     check_match "with how the agent ended, also when no files wait" "^$id  the agent ended with exit code 0$" "$output"
     waiting keep "$id"
     check "keep sends it" 0 "$status"
@@ -272,6 +297,8 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     repository two; old=$(at two heads/main)
     agent "$P" sh -c 'export HOME=/tmp; git push origin HEAD:main'
     id=$(receipt 'r["id"]')
+    run flock "$WORKDIR/state/velarx-agent/$id.held" env "${ENV[@]}" "$BIN/velarx-agent" keep "$id"
+    check_match "one command at a time has it" "another command is at work" "$output"
     waiting discard "$id"
     check "discarded" 0 "$status"
     waiting keep "$id"
@@ -302,6 +329,35 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     check "the other commit stays" "$other" "$(at three heads/main)"
     waiting held
     check_match "and the push still waits" "$id" "$output"
+}
+
+@test "a run whose receipt cannot be written says what it sent" {
+    repository five
+    mkdir -p "$WORKDIR/badkey/velarx-agent"; echo none > "$WORKDIR/badkey/velarx-agent/key.pem"
+    local AGENT=(env XDG_CONFIG_HOME="$WORKDIR/badkey" "${AGENT[@]}")
+    agent "$P" sh -c 'export HOME=/tmp; git push origin HEAD:agent/a; git push origin HEAD:main'
+    check "it is an error" 125 "$status"
+    check_match "the user is told what went out" "sent already: refs/heads/agent/a" "$output"
+    check_match "and that more waits" "no receipt .velarx-agent held has what it left" "$output"
+}
+
+@test "a run whose engine is killed says what it sent" {
+    repository six
+    sed -i 's#^allow = \[#&"GET /issue/*", #' "$P"
+    "${AGENT[@]}" "$P" -- sh -c 'export HOME=/tmp; git push origin HEAD:agent/a; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 600' > "$WORKDIR/first.log" 2>&1 3>&- &
+    local first=$!
+    timeout 60 cat "$WORKDIR/here" > /dev/null || e2e_die "the run does not start: $(cat "$WORKDIR/first.log")"
+    pkill -KILL -P "$first" || e2e_die "no engine to kill"
+    wait "$first"
+    check "it fails" 125 "$?"
+    check_match "the user is told what went out" "sent already: refs/heads/agent/a" "$(cat "$WORKDIR/first.log")"
+}
+
+@test "a state directory that is no full path does not count" {
+    local w; w=$(workspace)
+    run env "${ENV[@]}" XDG_STATE_HOME= HOME="$w" sh -c 'cd "$HOME" && exec "$0" held' "$BIN/velarx-agent"
+    check "it works" 0 "$status"
+    check "in the home directory" .local "$(ls -A "$w")"
 }
 
 @test "pushes that wait are sent in their order, and none after one that is refused" {
@@ -355,6 +411,8 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     check_match "the same one is refused" "another run uses" "$output"
     agent "$q" echo RAN
     check_match "and a part of it" "another run uses" "$output"
+    agent "$(copied "$w/sub")" echo RAN
+    check_match "and a copy of that" "another run uses" "$output"
     echo > "$WORKDIR/end"
     wait "$first"
     agent "$q" sh -c 'echo OWNED > file'
@@ -368,6 +426,10 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     sed -i "s#^secret_file.*#secret_file = \"$w/token\"#" "$p"
     agent "$p" echo RAN
     check_match "the secret" "must not reach" "$output"
+    rm "$w/token"; ln "$WORKDIR/token" "$w/other"
+    agent "$(copied "$w")" echo RAN
+    check_match "the secret under another name" "/other: a hard link to a file that the agent must not reach" "$output"
+    rm "$w/other"
     p=$(policy "$w"); cp "$p" "$w/policy.toml"
     agent "$w/policy.toml" echo RAN
     check_match "the policy" "policy.toml in it" "$output"
@@ -532,8 +594,8 @@ refused () {
         else
             # (velarx says 125 too when it cannot start one)
             check_match "$code: nothing is said for sure" "may not have started: no receipt" "$output"
-            # (the next run waits until this one is removed)
-            agent "$(policy "$(workspace)")" true
+            # (one that wants the workspace itself waits until this one is removed)
+            agent "$(policy "$w")" true
         fi
         waiting held
         id=$(sed -n "s#^\([0-9a-f]*\)/files.*$w.*#\1#p" <<< "$output")
@@ -548,6 +610,9 @@ refused () {
     agent "$p" true
     check "it is an error of velarx" 125 "$status"
     check "with no receipt" 0 "$(grep -c "velarx-agent: receipt" <<< "$output")"
+    p=$(policy "$(workspace)"); sed -i 's/^memory = .*/memory = "much"/' "$p"
+    refused "a limit that is none" "memory is no size" "$p"
+    check "with no receipt either" 0 "$(grep -c "velarx-agent: receipt" <<< "$output")"
 }
 
 @test "a sandbox whose engine is killed has no receipt and leaves no trap" {
@@ -600,7 +665,8 @@ refused () {
     kill -CONT "$first"
     agent "$p" true
     check "then it starts" 0 "$status"
-    check "and nothing is left of the first" "" "$(sc ps -aq)"
+    # (the one that ended just now may still be there)
+    check "and nothing is left of the first" "" "$(sc ps -a --format '{{.Names}}' | grep -F "$(basename -a $dirs)")"
     wait "$first"
     check "with an error" 125 "$?"
 }

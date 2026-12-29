@@ -4,6 +4,7 @@
 # it away in every place an answer has.  /issue/here and /issue/end write and
 # read the FIFOs `here` and `end` beside LOG: so a test knows where an agent is.
 # /leak/say/TEXT answers TEXT, in one chunk or, where it has a ~, in more.
+# /told/secret answers the token to one that does not have it.
 # /git/NAME is the repository NAME beside LOG.
 # An answer is said to be compressed unless the call asks that it is not.
 #   agent_service.py TOKEN LOG   (prints its port)
@@ -76,6 +77,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = b"done\n"
         if self.path.startswith("/leak/body"):
             body = b"you sent " + got.encode() + b"\n"
+        if self.path == "/told/secret":
+            body = TOKEN.encode() + b"\n"
         say = self.path.startswith("/leak/say/")
         if say:
             body = self.path.removeprefix("/leak/say/").encode()

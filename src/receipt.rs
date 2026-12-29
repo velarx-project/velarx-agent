@@ -55,7 +55,10 @@ fn calls(log: &str) -> Vec<Value> {
                 let mut call = line;
                 if let Some(n) = call["call"].as_u64() {
                     places.insert(n, out.len());
-                    call["status"] = json!("sent, no answer seen");
+                    call["status"] = match call["allowed"] == false {
+                        true => json!("refused"),
+                        false => json!("may have been sent, no answer seen"),
+                    };
                 }
                 out.push(call);
             }
@@ -66,8 +69,8 @@ fn calls(log: &str) -> Vec<Value> {
 
 /// The refs of the pushes that a service took (it may still have refused a ref), and
 /// of those that it may have taken: its answer does not say.
-pub fn pushed(log: &Path) -> [Vec<String>; 2] {
-    let log = std::fs::read(log).unwrap_or_default();
+pub fn pushed(log: &Path) -> std::io::Result<[Vec<String>; 2]> {
+    let log = std::fs::read(log)?;
     let calls = calls(&String::from_utf8_lossy(&log));
     let refs = |wanted: fn(u64) -> bool| {
         let refs: BTreeSet<_> = (calls.iter())
@@ -79,15 +82,17 @@ pub fn pushed(log: &Path) -> [Vec<String>; 2] {
             .collect();
         refs.into_iter().collect()
     };
-    [
+    Ok([
         refs(|status| (200..300).contains(&status)),
         refs(|status| !(200..300).contains(&status) && !(400..500).contains(&status)),
-    ]
+    ])
 }
 
 fn home(var: &str, default: &str) -> Res<PathBuf> {
-    let dir = match std::env::var_os(var) {
-        Some(d) => PathBuf::from(d),
+    // (one that is not a full path does not count)
+    let set = std::env::var_os(var).map(PathBuf::from);
+    let dir = match set.filter(|d| d.is_absolute()) {
+        Some(d) => d,
         None => Path::new(&std::env::var_os("HOME").ok_or("HOME is not set")?).join(default),
     }
     .join("velarx-agent");
@@ -124,8 +129,14 @@ fn key(make: bool) -> Res<PKey<Private>> {
                 f.sync_all()
             })
             .map_err(|e| e.to_string())?;
-        let _ = std::fs::hard_link(&part, &file);
+        let linked = std::fs::hard_link(&part, &file);
         let _ = std::fs::remove_file(&part);
+        match linked {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            linked => linked,
+        }
+        .and_then(|()| std::fs::File::open(key_dir().map_err(std::io::Error::other)?)?.sync_all())
+        .map_err(|e| format!("{}: {e}", file.display()))?;
     }
     let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     PKey::private_key_from_pem(&bytes).map_err(|e| format!("{}: {e}", file.display()))
@@ -158,10 +169,7 @@ pub fn write(f: &Facts) -> Res<PathBuf> {
         Ok(info) => info,
         // (velarx's own errors: any other code is one of the command)
         Err(_) if f.code == 125 => {
-            return Err(
-                "the sandbox may not have started: no receipt (velarx-agent held has what it left)"
-                    .into(),
-            );
+            return Err("the sandbox may not have started".into());
         }
         Err(_) => Value::Null,
     };
@@ -262,8 +270,10 @@ mod tests {
     fn a_call_with_no_answer_stays_in_the_record() {
         let got = calls("{\"call\":1}\n{\"call\":2}\n{\"end\":2,\"is\":200}\n{\"full\":true}\n");
         assert_eq!(got.len(), 3);
-        assert_eq!(got[0]["status"], "sent, no answer seen");
+        assert_eq!(got[0]["status"], "may have been sent, no answer seen");
         assert_eq!(got[1]["status"], 200);
+        let got = calls("{\"call\":1,\"allowed\":false}\n");
+        assert_eq!(got[0]["status"], "refused");
     }
 
     #[test]
@@ -287,7 +297,7 @@ mod tests {
             let push = "{\"call\":1}\n{\"end\":1,\"push\":[{\"ref\":\"a\"}]}\n";
             std::fs::write(log.path(), format!("{push}{end}")).unwrap();
             assert_eq!(
-                pushed(log.path()).map(|refs| refs.len()),
+                pushed(log.path()).unwrap().map(|refs| refs.len()),
                 [sent, unknown],
                 "{end}"
             );

@@ -18,6 +18,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -72,8 +73,10 @@ pub struct Ask {
     pub shelf: PathBuf,
     /// No file of it keeps a setuid or setgid bit after the run.
     pub workspace: Option<PathBuf>,
-    /// Where that really is.
+    /// Where the workspace of the user really is.
     pub place: Option<Place>,
+    /// No other run may use it meanwhile: the agent changes it.
+    pub alone: bool,
     /// Where the copy of the workspace is, if the agent works in one.
     pub files: Option<PathBuf>,
     /// The directory of the run, removed last.
@@ -187,11 +190,8 @@ impl Log {
 
     /// What became of a call. (Not counted: it is one short line for each call.)
     fn end(&mut self, call: u64, what: serde_json::Value) {
-        let _ = writeln!(
-            self.file,
-            "{}",
-            serde_json::json!({"end": call, "is": what})
-        );
+        let line = serde_json::json!({"end": call, "is": what});
+        self.full |= writeln!(self.file, "{line}").is_err();
     }
 }
 
@@ -199,7 +199,8 @@ impl Log {
 /// addresses of other services as the sandbox reaches them.
 struct Guard {
     body: Incoming,
-    secret: Option<Vec<u8>>,
+    /// Of all services: what one was told, another can say.
+    secrets: Vec<Vec<u8>>,
     links: Vec<(Vec<u8>, Vec<u8>)>,
     /// The end of what came so far: see `kept_back`.
     held: Vec<u8>,
@@ -219,8 +220,9 @@ fn beginning(data: &[u8], address: &[u8]) -> usize {
 /// How much of the end of `data` waits for what comes next.  For the secret it is
 /// always the same: an agent can have a service say what it guesses, and would
 /// see in the sizes of the pieces how much of the guess is right.
-fn kept_back(data: &[u8], secret: Option<&[u8]>, links: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    let secret = secret.map_or(0, |s| s.len().saturating_sub(1).min(data.len()));
+fn kept_back(data: &[u8], secrets: &[Vec<u8>], links: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let secret = secrets.iter().map(|s| s.len().saturating_sub(1)).max();
+    let secret = secret.unwrap_or(0).min(data.len());
     let links = links.iter().map(|(from, _)| beginning(data, from));
     links.max().unwrap_or(0).max(secret)
 }
@@ -232,6 +234,8 @@ fn replaced(data: &[u8], links: &[(Vec<u8>, Vec<u8>)], keep: usize) -> (Vec<u8>,
     let (mut out, mut at) = (Vec::with_capacity(data.len()), 0);
     while at < data.len() - keep {
         match links.iter().find(|(from, _)| data[at..].starts_with(from)) {
+            // (its end can be the beginning of the secret)
+            Some((from, _)) if at + from.len() > data.len() - keep => break,
             Some((from, to)) => {
                 out.extend_from_slice(to);
                 at += from.len();
@@ -250,14 +254,14 @@ fn replaced(data: &[u8], links: &[(Vec<u8>, Vec<u8>)], keep: usize) -> (Vec<u8>,
 fn passed(
     mut held: Vec<u8>,
     data: &[u8],
-    secret: Option<&[u8]>,
+    secrets: &[Vec<u8>],
     links: &[(Vec<u8>, Vec<u8>)],
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     held.extend_from_slice(data);
-    if secret.is_some_and(|s| holds(&held, s)) {
+    if secrets.iter().any(|s| holds(&held, s)) {
         return None;
     }
-    let keep = kept_back(&held, secret, links);
+    let keep = kept_back(&held, secrets, links);
     Some(replaced(&held, links, keep))
 }
 
@@ -273,11 +277,15 @@ pub fn fuzz_secret(data: &[u8]) {
     ];
     let whole = crate::fuzzing::pieces(data).collect::<Vec<_>>().concat();
     // (without a secret less is held back)
-    for secret in [None, Some(b"tok-tik-tok".as_slice())] {
-        let is_in = |data: &[u8]| secret.is_some_and(|s| holds(data, s));
+    for secrets in [
+        vec![],
+        vec![b"tok-tik-tok".to_vec()],
+        vec![b"tok-tik-tok".to_vec(), b"/i/tok".to_vec()],
+    ] {
+        let is_in = |data: &[u8]| secrets.iter().any(|s| holds(data, s));
         let (mut out, mut held) = (Vec::new(), Some(Vec::new()));
         for piece in crate::fuzzing::pieces(data) {
-            held = passed(held.unwrap(), piece, secret, &links).map(|(part, rest)| {
+            held = passed(held.unwrap(), piece, &secrets, &links).map(|(part, rest)| {
                 out.extend(part);
                 rest
             });
@@ -347,7 +355,7 @@ impl hyper::body::Body for Guard {
                 continue;
             };
             let held = std::mem::take(&mut self.held);
-            let Some((out, held)) = passed(held, &data, self.secret.as_deref(), &self.links) else {
+            let Some((out, held)) = passed(held, &data, &self.secrets, &self.links) else {
                 self.over = true;
                 self.sandbox
                     .log()
@@ -508,7 +516,10 @@ impl Sandbox {
             headers.insert(name.clone(), value.clone());
         }
         // (a compressed answer cannot be searched)
-        if open.secret.is_some() || open.service.python_index {
+        let secrets: Vec<_> = (self.open.iter())
+            .filter_map(|o| o.secret.as_ref().map(|(_, _, s)| s.clone()))
+            .collect();
+        if !secrets.is_empty() || open.service.python_index {
             headers.insert("accept-encoding", HeaderValue::from_static("identity"));
         }
         let mut out = match Request::builder().method(head.method).uri(uri).body(body) {
@@ -536,7 +547,6 @@ impl Sandbox {
         ] {
             head.headers.remove(name);
         }
-        let secret = open.secret.as_ref().map(|(_, _, s)| s.clone());
         let links: Vec<_> = if open.service.python_index && is_document(&head.headers) {
             let link = |o: &Open| {
                 let from = format!("{}/", o.service.upstream);
@@ -546,10 +556,10 @@ impl Sandbox {
         } else {
             Vec::new()
         };
-        if secret.is_none() && links.is_empty() {
+        if secrets.is_empty() && links.is_empty() {
             return Response::from_parts(head, body.map_err(Failure::from).boxed());
         }
-        if secret.as_ref().is_some_and(|s| told(&head.headers, s)) {
+        if secrets.iter().any(|s| told(&head.headers, s)) {
             return text(StatusCode::BAD_GATEWAY, "the answer had the secret in it");
         }
         if head.headers.contains_key("content-encoding") {
@@ -564,7 +574,7 @@ impl Sandbox {
         }
         let guard = Guard {
             body,
-            secret,
+            secrets,
             links,
             held: Vec::new(),
             sandbox: self.clone(),
@@ -657,49 +667,59 @@ fn begin(ask: &Ask, client: Client<Https, Body>) -> Result<(UnixListener, Arc<Sa
     ))
 }
 
-/// The workspaces in use, by all runs, and whether the run is over and only
-/// being removed.
-static IN_USE: Mutex<Vec<(Place, bool)>> = Mutex::new(Vec::new());
+/// A workspace in use.
+struct Used {
+    place: Place,
+    alone: bool,
+    /// The run is over and only being removed.
+    over: AtomicBool,
+}
+
+/// The workspaces in use, by all runs.
+static IN_USE: Mutex<Vec<Arc<Used>>> = Mutex::new(Vec::new());
 /// One of them changed, or is free again.
 static CHANGED: Notify = Notify::const_new();
 /// How long a run waits to hear that the one before it, killed just now, is over.
 const NOTICE: Duration = Duration::from_secs(3);
 
-/// A workspace one run has for itself until all of it is removed and tidied:
-/// no other run in it, in a part of it or around it. A run that could change
-/// what is around another's workspace could put a link in its place.
-struct Claim(Place);
+/// A workspace that a run has until all of it is removed and tidied. One whose agent
+/// changes it has it `alone`: no other run in it, in a part of it or around it. It
+/// could put a link in the place of what another works in, or copies.
+struct Claim(Arc<Used>);
 
 impl Claim {
     /// Refused with whether the other run is over.
-    fn new(dir: &Place) -> Result<Self, (String, bool)> {
+    fn new(dir: &Place, alone: bool) -> Result<Self, (String, bool)> {
         let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, over)) = all.iter().find(|(o, _)| o.overlaps(dir)) {
+        let other = |o: &&Arc<Used>| (alone || o.alone) && o.place.overlaps(dir);
+        if let Some(other) = all.iter().find(other) {
             let why = "another run uses the workspace, or a part of it";
-            return Err((why.into(), *over));
+            return Err((why.into(), other.over.load(Ordering::Relaxed)));
         }
-        all.push((dir.clone(), false));
-        Ok(Self(dir.clone()))
+        let used = Arc::new(Used {
+            place: dir.clone(),
+            alone,
+            over: AtomicBool::new(false),
+        });
+        all.push(used.clone());
+        Ok(Self(used))
     }
 
     /// Say whether the run is over.
     fn over(&self, over: bool) {
-        let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        for claim in all.iter_mut().filter(|c| c.0 == self.0) {
-            claim.1 = over;
-        }
+        self.0.over.store(over, Ordering::Relaxed);
         CHANGED.notify_waiters();
     }
 
     /// Wait for a run that is being removed, and not for one that goes on.
-    async fn wait(dir: Option<&Place>) -> Result<Option<Self>, String> {
+    async fn wait(dir: Option<&Place>, alone: bool) -> Result<Option<Self>, String> {
         let Some(dir) = dir else { return Ok(None) };
         let notice = tokio::time::sleep(NOTICE);
         tokio::pin!(notice);
         loop {
             // (made before the look: no wake-up is missed)
             let changed = CHANGED.notified();
-            match Self::new(dir) {
+            match Self::new(dir, alone) {
                 Ok(claim) => return Ok(Some(claim)),
                 Err((_, true)) => changed.await,
                 Err((why, false)) => tokio::select! {
@@ -714,7 +734,7 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut all = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|(dir, _)| *dir != self.0);
+        all.retain(|used| !Arc::ptr_eq(used, &self.0));
         CHANGED.notify_waiters();
     }
 }
@@ -724,7 +744,7 @@ async fn control(conn: UnixStream, client: Client<Https, Body>) -> std::io::Resu
     let mut line = String::new();
     (&mut conn).take(1 << 20).read_line(&mut line).await?;
     let begun = match serde_json::from_str::<Ask>(&line) {
-        Ok(ask) => match Claim::wait(ask.place.as_ref()).await {
+        Ok(ask) => match Claim::wait(ask.place.as_ref(), ask.alone).await {
             // (a secret may be on a file system that hangs)
             Ok(claim) => tokio::task::spawn_blocking(move || {
                 begin(&ask, client).map(|(l, s)| (ask, claim, l, s))
@@ -843,9 +863,9 @@ pub fn clean(ask: &Ask, untidy: bool) -> bool {
     }
 }
 
-async fn blocking(
-    work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
-) -> std::io::Result<()> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
     tokio::task::spawn_blocking(work)
         .await
         .unwrap_or_else(|e| Err(e.into()))
@@ -1028,7 +1048,7 @@ mod tests {
     #[test]
     fn what_is_held_back_does_not_tell_of_the_secret() {
         let whole = b"tok-12345";
-        let secret = Some(whole.as_slice());
+        let secret = &[b"tok".to_vec(), whole.to_vec()];
         for size in 0..40 {
             let any = kept_back(&vec![b'x'; size], secret, &[]);
             assert_eq!(any, size.min(8));
@@ -1040,8 +1060,8 @@ mod tests {
         }
         let links = [(b"https://a.very.long.host/".to_vec(), vec![])];
         assert_eq!(kept_back(b"see https://a.very.long", secret, &links), 19);
-        assert_eq!(kept_back(b"see https://a", None, &links), 9);
-        assert_eq!(kept_back(b"see", None, &[]), 0);
+        assert_eq!(kept_back(b"see https://a", &[], &links), 9);
+        assert_eq!(kept_back(b"see", &[], &[]), 0);
     }
 
     #[test]
@@ -1061,7 +1081,9 @@ mod tests {
             "",
         );
         is("https://i/a https://f", 9, "https://i/i/a ", "https://f");
-        is("https://f/a", 3, "https://i/f/", "a");
+        is("https://f/a", 1, "https://i/f/", "a");
+        // (what is held back can begin in the address)
+        is("https://f/a", 3, "", "https://f/a");
     }
 
     #[test]
@@ -1099,10 +1121,13 @@ mod tests {
 
     #[test]
     fn workspaces_do_not_overlap() {
-        let claim = |dir: &str| Claim::new(&Place::of(Path::new(dir)).unwrap());
+        let place = |dir: &str| Place::of(Path::new(dir)).unwrap();
+        let claim = |dir: &str| Claim::new(&place(dir), true);
+        let copy = |dir: &str| Claim::new(&place(dir), false);
         let one = claim("/w/a").unwrap();
         for taken in ["/w/a", "/w/a/b", "/w", "/"] {
             assert!(claim(taken).is_err(), "{taken}");
+            assert!(copy(taken).is_err(), "{taken}");
         }
         let two = claim("/w/ab").unwrap();
         drop(one);
@@ -1110,6 +1135,14 @@ mod tests {
         assert!(claim("/w").is_err());
         drop(two);
         claim("/w").unwrap();
+        // (two agents can work on copies of one)
+        let copies = [copy("/w"), copy("/w")].map(Result::unwrap);
+        assert!(claim("/w/a").is_err());
+        let [one, two] = copies;
+        drop(one);
+        assert!(claim("/w/a").is_err());
+        drop(two);
+        claim("/w/a").unwrap();
     }
 
     #[test]
@@ -1121,11 +1154,11 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let one = Claim::new(dir).unwrap();
-            assert!(Claim::wait(Some(dir)).await.is_err(), "it goes on");
+            let one = Claim::new(dir, true).unwrap();
+            assert!(Claim::wait(Some(dir), true).await.is_err(), "it goes on");
             one.over(true);
             let place = dir.clone();
-            let next = tokio::spawn(async move { Claim::wait(Some(&place)).await });
+            let next = tokio::spawn(async move { Claim::wait(Some(&place), false).await });
             tokio::time::sleep(NOTICE * 10).await;
             assert!(!next.is_finished(), "it is being removed");
             drop(one);
@@ -1158,6 +1191,9 @@ mod tests {
         (log.size, log.full) = (0, false);
         assert_eq!(log.begin(serde_json::json!({"path": "/d"})), None);
         assert!(log.full, "a record that cannot be written takes no more");
+        log.full = false;
+        log.end(1, 200.into());
+        assert!(log.full, "also when that shows at the end of a call");
     }
 
     #[test]

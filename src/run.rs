@@ -8,6 +8,7 @@ use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, Pid, PidfdFlags};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs::Metadata;
 use std::io::ErrorKind::NotFound;
 use std::io::{BufRead, BufReader, Write};
@@ -161,8 +162,9 @@ const ASK: &str = "ask.json";
 
 /// Remove what is left of the runs that were killed together with their broker, for
 /// one who has the lock of all runs. (Nothing of them runs: their sandboxes ended
-/// with it.)
-fn sweep(dir: &Path) {
+/// with it.) Whether all of them are known to be gone.
+fn sweep(dir: &Path) -> bool {
+    let mut gone = true;
     for run in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if !run.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -170,7 +172,7 @@ fn sweep(dir: &Path) {
         let file = run.path().join(ASK);
         match std::fs::read(&file).map(|text| serde_json::from_slice(&text)) {
             Ok(Ok(ask)) => {
-                broker::clean(&ask, true);
+                gone &= broker::clean(&ask, true);
             }
             // (its sandbox did not start)
             Err(e) if e.kind() == NotFound => drop(Clean(run.path())),
@@ -179,6 +181,7 @@ fn sweep(dir: &Path) {
             Err(e) => eprintln!("velarx-agent: {}: {e}", file.display()),
         }
     }
+    gone
 }
 
 /// Remove what is left of killed runs, if no broker and no run is there to do it.
@@ -223,7 +226,9 @@ fn broker(dir: &Path, env: &[(String, String)]) -> Res<(UnixStream, String, impl
     // (a new broker does not know the runs of one that was killed: they stop their
     // sandboxes first)
     hold(FlockOperation::LockExclusive)?;
-    sweep(dir);
+    if !sweep(dir) {
+        return Err("the sandbox of an earlier run may still run".into());
+    }
     let unit = format!("velarx-agent-broker-{}.service", receipt::random_id()?);
     std::fs::write(&name, &unit).map_err(|e| format!("{}: {e}", name.display()))?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -290,6 +295,39 @@ fn apart(workspace: &Path, guards: &[PathBuf]) -> Res<Place> {
         }
     }
     Ok(place)
+}
+
+/// The files of `guards`, or in them, by their numbers: they have the same ones under
+/// another name.
+fn numbers(guards: &[PathBuf]) -> BTreeSet<(u64, u64)> {
+    let inside = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.map(|e| e.path())
+    };
+    (guards.iter())
+        .flat_map(|g| inside(g).chain([g.clone()]))
+        .filter_map(|file| file.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| (m.dev(), m.ino()))
+        .collect()
+}
+
+/// What the user is told of the pushes in the record of the calls.
+fn pushes(calls: &Path) -> String {
+    let [sent, unknown] = match receipt::pushed(calls) {
+        Ok(refs) => refs.map(|refs| refs.join(", ")),
+        Err(e) => return format!("velarx-agent: which pushes were sent is not known: {e}\n"),
+    };
+    let mut out = String::new();
+    if !sent.is_empty() {
+        out += &format!("velarx-agent: pushes sent already: {sent}\n");
+    }
+    if !unknown.is_empty() {
+        out += &format!(
+            "velarx-agent: pushes that may have been sent (look at the server): {unknown}\n"
+        );
+    }
+    out
 }
 
 /// Refuse a workspace that others can enter: a setuid file the agent makes there
@@ -372,6 +410,9 @@ pub fn run(options: &Options) -> Res<i32> {
     if command.is_empty() {
         return Err("no command".into());
     }
+    if !policy::is_size(&p.memory) {
+        return Err(bad(&format!("memory is no size: {:?}", p.memory)));
+    }
     if p.services.iter().filter(|s| s.python_index).count() > 1 {
         return Err("two services are the Python index".into());
     }
@@ -398,6 +439,7 @@ pub fn run(options: &Options) -> Res<i32> {
         _ => Some(runsc(&p)?),
     };
     let mut place = None;
+    let mut guarded = BTreeSet::new();
     if let Some(workspace) = &p.workspace {
         let policy = std::path::absolute(&options.policy).map_err(|e| e.to_string())?;
         let mut guards = vec![policy, velarx_program.clone(), relay.clone(), run_dir()?];
@@ -424,10 +466,8 @@ pub fn run(options: &Options) -> Res<i32> {
             guards.push(std::path::absolute(dir).map_err(|e| e.to_string())?);
         }
         let real = apart(workspace, &guards)?;
-        if p.in_place {
-            place = Some(real);
-            closed(workspace)?;
-        }
+        guarded = numbers(&guards);
+        place = Some(real);
     }
 
     // (only now: a program in the workspace would be the agent's)
@@ -479,6 +519,7 @@ pub fn run(options: &Options) -> Res<i32> {
         shelf: push::shelf(&id)?,
         workspace: work.clone(),
         place,
+        alone: p.in_place,
         files: home.clone(),
         dir: dir.clone(),
     };
@@ -508,10 +549,11 @@ pub fn run(options: &Options) -> Res<i32> {
 
     // (looked at now that no other run can change it)
     let held = Cell::new(None);
+    let at_work = Cell::new(None);
     let before = match (&p.workspace, &home) {
         (Some(real), Some(home)) => {
             plain(real)?;
-            files::copy(real, home)?;
+            files::copy(real, home, &guarded)?;
             held.set(files::lock(home)?);
             let before = tree::look(&files::tree_of(home), false, None);
             tree::may_start(&before.tree)?;
@@ -520,6 +562,8 @@ pub fn run(options: &Options) -> Res<i32> {
         }
         (Some(real), None) => {
             plain(real)?;
+            closed(real)?;
+            at_work.set(Some(files::at_work(real)?));
             Some(look(real)?)
         }
         _ => None,
@@ -597,6 +641,7 @@ pub fn run(options: &Options) -> Res<i32> {
     let mut tell = |what: u8| control.write_all(&[what]).map_err(|e| e.to_string());
     // (nobody else would remove the sandbox then)
     let lost = |e: String| {
+        eprint!("{}", pushes(&calls));
         drop(held.take());
         let what = match broker::clean(&ask, true) {
             true => "is stopped".into(),
@@ -624,8 +669,12 @@ pub fn run(options: &Options) -> Res<i32> {
     tell(broker::ENDED)
         .and_then(|()| hear("done"))
         .map_err(lost)?;
+    let pushed = pushes(&calls);
     // (killed itself, and the agent may go on: the broker ends and tidies it)
-    let code = (status.code()).ok_or("the sandbox was killed: no receipt")?;
+    let code = status.code().ok_or_else(|| {
+        eprint!("{pushed}");
+        "the sandbox was killed: no receipt"
+    })?;
     let after = (work.as_deref()).map(|dir| tree::look(dir, true, before.as_ref()));
 
     let info = Command::new(&velarx[0])
@@ -634,7 +683,10 @@ pub fn run(options: &Options) -> Res<i32> {
         .args(&velarx[1..])
         .args(["container", "inspect", &name])
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            eprint!("{pushed}");
+            e.to_string()
+        })?;
     // (without a receipt the broker keeps the record of the calls)
     let written = receipt::write(&receipt::Facts {
         id: &id,
@@ -647,8 +699,11 @@ pub fn run(options: &Options) -> Res<i32> {
         calls: &calls,
         before: before.map(|look| look.tree),
         after: after.as_ref().map(|look| &look.tree),
+    });
+    let written = written.map_err(|e| {
+        eprint!("{pushed}");
+        format!("{e}: no receipt (velarx-agent held has what it left)")
     })?;
-    let pushed = receipt::pushed(&calls);
     let files = match (&home, &after) {
         (Some(home), Some(after)) => files::ended(home, after),
         _ => Ok(None),
@@ -659,13 +714,7 @@ pub fn run(options: &Options) -> Res<i32> {
         broker::clean(&ask, false);
     }
     eprintln!("velarx-agent: receipt {}", written.display());
-    let [sent, unknown] = pushed.map(|refs| refs.join(", "));
-    if !sent.is_empty() {
-        eprintln!("velarx-agent: pushes sent already: {sent}");
-    }
-    if !unknown.is_empty() {
-        eprintln!("velarx-agent: pushes that may have been sent (look at the server): {unknown}");
-    }
+    eprint!("{pushed}");
     match files {
         Ok(None) => {}
         Ok(Some(told)) => eprintln!(

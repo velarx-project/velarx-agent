@@ -289,6 +289,8 @@ fn hash(path: &Path, left: &mut u64) -> std::io::Result<Option<String>> {
     loop {
         match f.read(&mut buf)? {
             0 => return Ok(Some(format!("sha256:{}", hex::encode(sum.finalize())))),
+            // (it grows)
+            n if n as u64 > *left => return Ok(None),
             n => {
                 sum.update(&buf[..n]);
                 *left = left.saturating_sub(n as u64);
@@ -310,7 +312,12 @@ fn shown(name: &OsStr) -> String {
         for c in part.valid().chars() {
             match c {
                 '\\' => out += "\\\\",
-                c if c.is_control() || c == '"' => {
+                // (some turn the direction of the text)
+                c if c.is_control()
+                    || c == '"'
+                    || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+                {
                     bytes(&mut out, c.encode_utf8(&mut [0; 4]).as_bytes())
                 }
                 c => out.push(c),
@@ -424,6 +431,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_no_end_is_too_large() {
+        // (its length is 0)
+        let none = hash(Path::new("/proc/self/maps"), &mut 10).unwrap();
+        assert_eq!(none, None);
+        assert!(hash(Path::new("/proc/self/maps"), &mut (1 << 30))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn a_name_leads_back_to_its_path() {
         for name in [
             &b"a b"[..],
@@ -432,12 +449,14 @@ mod tests {
             b"\xff\xfe",
             b"\x1b[0m\"",
             "é\u{85}".as_bytes(),
+            "a\u{202e}txt.sh".as_bytes(),
         ] {
             let name = OsStr::from_bytes(name);
             let path = Path::new("dir").join(name);
             assert_eq!(path_of(&format!("/dir/{}", shown(name))), path);
         }
         assert_eq!(path_of("/"), PathBuf::new());
+        assert_eq!(shown(OsStr::new("a\u{202e}b")), "a\\xe2\\x80\\xaeb");
     }
 
     fn t(l: &[(&str, &str)]) -> Tree {

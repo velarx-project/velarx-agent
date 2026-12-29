@@ -19,6 +19,7 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use velarx_sys::fd::proc_path;
 
 /// What the copy is of, and what was in it at the start.
 #[derive(Serialize, Deserialize)]
@@ -106,14 +107,14 @@ fn about_of(home: &Path) -> PathBuf {
 }
 
 /// Copy the workspace. What a run may not start with is refused: see
-/// `tree::may_start`.
-pub fn copy(workspace: &Path, home: &Path) -> Res<()> {
+/// `tree::may_start`. So is one of the files `guarded`, by device and inode.
+pub fn copy(workspace: &Path, home: &Path, guarded: &BTreeSet<(u64, u64)>) -> Res<()> {
     crate::private_dir(home)?;
     let to = tree_of(home);
     let (mut dirs, mut bad) = (Vec::new(), None);
     tree::walk(workspace, false, &mut |name, found| {
         if bad.is_none() {
-            bad = copy_one(name, found, &to, &mut dirs)
+            bad = copy_one(name, found, &to, &mut dirs, guarded)
                 .err()
                 .map(|e| format!("the workspace cannot be used: {name}: {e}"));
         }
@@ -129,7 +130,13 @@ pub fn copy(workspace: &Path, home: &Path) -> Res<()> {
     Ok(())
 }
 
-fn copy_one(name: &str, found: Found, to: &Path, dirs: &mut Vec<(PathBuf, u32)>) -> Res<()> {
+fn copy_one(
+    name: &str,
+    found: Found,
+    to: &Path,
+    dirs: &mut Vec<(PathBuf, u32)>,
+    guarded: &BTreeSet<(u64, u64)>,
+) -> Res<()> {
     let (from, meta) = found?;
     let to = to.join(tree::path_of(name));
     let (kind, mode) = (meta.file_type(), meta.mode() & 0o7777);
@@ -146,6 +153,11 @@ fn copy_one(name: &str, found: Found, to: &Path, dirs: &mut Vec<(PathBuf, u32)>)
         let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
         let from = OpenOptions::new().read(true).custom_flags(flags).open(from);
         let new = |mut from: File| {
+            let is = from.metadata()?;
+            if guarded.contains(&(is.dev(), is.ino())) {
+                let why = "a hard link to a file that the agent must not reach";
+                return Err(std::io::Error::other(why));
+            }
             let mut to = new_file(&to)?;
             std::io::copy(&mut from, &mut to)?;
             to.set_permissions(Permissions::from_mode(mode))?;
@@ -369,7 +381,7 @@ fn runs(name: &str) -> bool {
     // (a link or a file in place of .git names another repository)
     last == ".git"
         || parts.any(|p| p == "hooks")
-        || name.contains("/.git/") && last.starts_with("config")
+        || name.contains("/.git/") && (last.starts_with("config") || last == "commondir")
 }
 
 impl Kept {
@@ -453,6 +465,10 @@ impl Kept {
             if what.starts_with(MISSING) {
                 return Err(format!("not all of the copy can be read: {name}: {what}"));
             }
+            let unread = |n: &&str| now.get(*n).is_some_and(|w| w.starts_with(MISSING));
+            if let Some(dir) = above(name).chain([name.as_str()]).find(unread) {
+                return Err(format!("not all of the workspace can be read: {dir}"));
+            }
             let is = now.get(name);
             let gone = what == "deleted";
             if [SOCKET, SPECIAL].contains(&what.as_str())
@@ -517,28 +533,37 @@ impl Kept {
         self.changed.get(name).filter(|_| !is_dir(was))
     }
 
+    /// Whether what is `todo` is still about what the look `first` saw: an editor may
+    /// have saved a file since.
+    fn still(&self, first: &tree::Look, todo: &[(&str, &str)]) -> Res<()> {
+        let now = tree::look(&self.about.workspace, false, Some(first)).tree;
+        let other = |name: &&str| now.get(*name) != first.tree.get(*name);
+        let other: Vec<_> = todo.iter().map(|(name, _)| *name).filter(other).collect();
+        match other.is_empty() {
+            true => Ok(()),
+            false => Err(format!("changed just now: {}", some(&other))),
+        }
+    }
+
     fn keep(&self) -> Res<()> {
         save(&self.home)?;
         let real = &self.about.workspace;
         let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", real.display());
-        if real.canonicalize().map_err(|e| bad(&e))? != *real {
-            return Err(bad(&"it is a link now"));
-        }
-        let root = open_root(real).map_err(|e| bad(&e))?;
-        rustix::fs::flock(&root, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| bad(&"another keep is at work there"))?;
+        let root = open_real(real)?;
+        alone_in(&root, real)?;
         let mark = self.home.join("applying.json");
         let began = Began::read(&mark)?;
         if let Some(began) = &began {
             remove(&real.join(&began.stage))?;
         }
-        let now = tree::look(real, false, None).tree;
-        let todo = self.todo(&now, began.as_ref())?;
+        let first = tree::look(real, false, None);
+        let now = &first.tree;
+        let todo = self.todo(now, began.as_ref())?;
         let copy = open_root(&tree_of(&self.home)).map_err(|e| e.to_string())?;
         let again = began.is_some();
         let mut work = Began {
             stage: format!("{STAGE}{}", receipt::random_id()?),
-            opened: closed(&now, &todo),
+            opened: closed(now, &todo),
         };
         // (another mode than OPEN is one that the user gave it since, or its own)
         let left = began.unwrap_or_default().opened.into_iter();
@@ -554,6 +579,7 @@ impl Kept {
             }
             // (else a power loss could leave empty files in their places)
             rustix::fs::syncfs(&root).map_err(|e| format!("nothing was written: {e}"))?;
+            (self.still(&first, &todo)).map_err(|e| format!("nothing was written: {e}"))?;
             Ok(stage)
         });
         let stage = match filled {
@@ -723,7 +749,20 @@ impl Stage {
             symlinkat(link, &self.dir, i.to_string())?;
             return Ok(());
         }
-        let mut from = File::from(open_in(copy, &tree::path_of(name), OFlags::NONBLOCK)?);
+        let path = tree::path_of(name);
+        let from = open_in(copy, &path, OFlags::NONBLOCK).or_else(|e| match e {
+            // (the agent closed it to the user too)
+            Errno::ACCESS => {
+                let closed = open_in(copy, &path, OFlags::PATH)?;
+                let was = Mode::from_raw_mode(rustix::fs::fstat(&closed)?.st_mode);
+                rustix::fs::chmod(proc_path(&closed), Mode::RUSR)?;
+                let from = open_in(copy, &path, OFlags::NONBLOCK);
+                rustix::fs::chmod(proc_path(&closed), was)?;
+                from
+            }
+            _ => Err(e),
+        });
+        let mut from = File::from(from?);
         // (by the open directory: another agent could put a link in place of it)
         let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let mut to = File::from(openat(&self.dir, i.to_string(), new, Mode::RUSR)?);
@@ -759,6 +798,66 @@ impl Drop for Stage {
     fn drop(&mut self) {
         let _ = remove(&self.path);
     }
+}
+
+/// The workspace, for the one that changes it: for a `keep`, or for an agent.
+fn open_real(real: &Path) -> Res<File> {
+    let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", real.display());
+    if real.canonicalize().map_err(|e| bad(&e))? != *real {
+        return Err(bad(&"it is a link now"));
+    }
+    open_root(real).map_err(|e| bad(&e))
+}
+
+fn alone_in(root: &File, real: &Path) -> Res<()> {
+    rustix::fs::flock(root, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        let who = "another keep, or an agent with in_place, is at work there";
+        format!("{}: {who}", real.display())
+    })
+}
+
+/// Let no `keep` write to the workspace while an agent changes it: until the file is
+/// closed. (One of a directory in it or around it can: the agent sees and changes
+/// only what it may anyway.)
+pub fn at_work(real: &Path) -> Res<File> {
+    let root = open_real(real)?;
+    rustix::fs::flock(&root, FlockOperation::NonBlockingLockShared)
+        .map_err(|_| format!("{}: a keep is at work there", real.display()))?;
+    Ok(root)
+}
+
+/// Take away what a `keep` that was stopped left in the workspace for itself, and close
+/// the directories that it opened.
+fn give_up(home: &Path) -> Res<()> {
+    let find = |began| {
+        let real = About::of(home)?.workspace;
+        Ok((began, open_real(&real)?, real))
+    };
+    let found = Began::read(&home.join("applying.json"));
+    let (began, root, real) = match found.and_then(|b| b.map(find).transpose()) {
+        Ok(None) => return Ok(()),
+        Ok(Some(found)) => found,
+        // (it is not found later either)
+        Err(e) => {
+            eprintln!("velarx-agent: what a keep that was stopped left stays: {e}");
+            return Ok(());
+        }
+    };
+    alone_in(&root, &real)?;
+    remove(&real.join(&began.stage))?;
+    for (name, was) in &began.opened {
+        let bad = |e: Errno| format!("{name}: {e}");
+        let dir = match open_in(&root, &tree::path_of(name), OFlags::DIRECTORY) {
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            dir => dir.map_err(bad)?,
+        };
+        // (another mode is one that the user gave it since)
+        let is = Mode::from_raw_mode(rustix::fs::fstat(&dir).map_err(bad)?.st_mode);
+        if is == mode(OPEN) {
+            rustix::fs::fchmod(&dir, mode(was)).map_err(bad)?;
+        }
+    }
+    Ok(())
 }
 
 /// The copies that wait, of all runs.
@@ -868,6 +967,7 @@ pub fn discard(id: &str) -> Res<bool> {
     };
     // (also one that cannot be read any more)
     let told = Kept::of(&home, None).map_or_else(|e| e, |kept| kept.told());
+    give_up(&home).map_err(|e| format!("nothing was discarded: {e}"))?;
     forget(&home)?;
     println!("discarded {told}");
     Ok(true)
@@ -897,7 +997,7 @@ mod tests {
         }
         std::fs::set_permissions(work.join("tool"), Permissions::from_mode(0o755)).unwrap();
         symlink("same", work.join("link")).unwrap();
-        copy(&work, &home).unwrap();
+        copy(&work, &home, &BTreeSet::new()).unwrap();
         let copy = tree_of(&home);
         begin(&home, &work, &tree::look(&copy, false, None).tree).unwrap();
         Case {
@@ -908,14 +1008,18 @@ mod tests {
         }
     }
 
+    /// Wait until the last lock is gone: a program that another test starts has a copy
+    /// of it until its exec.
+    fn unlocked(dir: &Path) {
+        if let Ok(dir) = File::open(dir) {
+            rustix::fs::flock(&dir, FlockOperation::LockExclusive).unwrap();
+            rustix::fs::flock(&dir, FlockOperation::Unlock).unwrap();
+        }
+    }
+
     impl Case {
         fn keep(&self) -> Res<()> {
-            // (a program that another test starts has a copy of the lock of the last keep
-            // until its exec)
-            if let Ok(work) = File::open(&self.work) {
-                rustix::fs::flock(&work, FlockOperation::LockExclusive).unwrap();
-                rustix::fs::flock(&work, FlockOperation::Unlock).unwrap();
-            }
+            unlocked(&self.work);
             Kept::of(&self.home, None)?.keep()
         }
         fn staged(&self) -> usize {
@@ -1177,6 +1281,81 @@ mod tests {
     }
 
     #[test]
+    fn a_keep_that_was_stopped_is_given_up() {
+        let c = case();
+        let dir = c.work.join("dir");
+        let set = |m| std::fs::set_permissions(&dir, Permissions::from_mode(m)).unwrap();
+        let is = || dir.metadata().unwrap().mode() & 0o7777;
+        let began = Began {
+            stage: ".velarx-agent-ab".into(),
+            opened: [("/dir".to_string(), "directory mode 0555".to_string())].into(),
+        };
+        let text = serde_json::to_vec(&began).unwrap();
+        for (now, then) in [(0o700, 0o555), (0o750, 0o750)] {
+            std::fs::create_dir(c.work.join(".velarx-agent-ab")).unwrap();
+            write_whole(&c.home.join("applying.json"), &text).unwrap();
+            set(now);
+            unlocked(&c.work);
+            let agent = at_work(&c.work).unwrap();
+            assert!(give_up(&c.home).is_err());
+            assert_eq!((c.staged(), is()), (1, now), "it can be tidied later");
+            drop(agent);
+            unlocked(&c.work);
+            give_up(&c.home).unwrap();
+            assert_eq!((c.staged(), is()), (0, then));
+        }
+        set(0o755);
+        // (one that is gone keeps nobody from discarding)
+        std::fs::remove_dir_all(&c.work).unwrap();
+        give_up(&c.home).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_saved_during_a_keep_is_not_lost() {
+        let c = case();
+        std::fs::write(c.copy.join("old"), "agent").unwrap();
+        let kept = Kept::of(&c.home, None).unwrap();
+        let first = tree::look(&c.work, false, None);
+        let todo = kept.todo(&first.tree, None).unwrap();
+        std::fs::write(c.work.join("same"), "user").unwrap();
+        kept.still(&first, &todo).unwrap();
+        std::fs::write(c.work.join("old"), "user").unwrap();
+        assert!(kept.still(&first, &todo).unwrap_err().contains("/old"));
+    }
+
+    #[test]
+    fn a_keep_and_an_agent_do_not_change_a_workspace_at_once() {
+        let c = case();
+        std::fs::write(c.copy.join("old"), "agent").unwrap();
+        let agent = at_work(&c.work).unwrap();
+        let why = Kept::of(&c.home, None).unwrap().keep().unwrap_err();
+        assert!(why.contains("an agent with in_place"), "{why}");
+        drop(agent);
+        c.keep().unwrap();
+    }
+
+    #[test]
+    fn what_is_closed_is_not_taken_for_gone() {
+        let c = case();
+        let set = |p: &Path, m| std::fs::set_permissions(p, Permissions::from_mode(m)).unwrap();
+        std::fs::remove_file(c.copy.join("dir/in")).unwrap();
+        set(&c.work.join("dir"), 0);
+        let why = c.keep().unwrap_err();
+        set(&c.work.join("dir"), 0o755);
+        assert!(why.contains("not all of the workspace"), "{why}");
+        // (a file that the agent closed comes as it is)
+        std::fs::write(c.copy.join("new"), "agent").unwrap();
+        set(&c.copy.join("new"), 0);
+        c.keep().unwrap();
+        for new in [c.work.join("new"), c.copy.join("new")] {
+            assert_eq!(new.metadata().unwrap().mode() & 0o7777, 0);
+        }
+        set(&c.work.join("new"), 0o600);
+        assert_eq!(c.read("new"), "agent");
+        assert!(!c.work.join("dir/in").exists());
+    }
+
+    #[test]
     fn a_keep_that_goes_on_takes_nothing_from_the_user() {
         // (what the user did since, to what the agent changed)
         let c = case();
@@ -1299,7 +1478,7 @@ mod tests {
         std::fs::create_dir_all(work.join("dir")).unwrap();
         set(work.join("dir"), 0o555);
         let home = work.with_file_name("1.files");
-        copy(&work, &home).unwrap();
+        copy(&work, &home, &BTreeSet::new()).unwrap();
         let tree = tree_of(&home);
         begin(&home, &work, &tree::look(&tree, false, None).tree).unwrap();
         set(tree.join("dir"), 0o755);
@@ -1321,6 +1500,7 @@ mod tests {
         settle(&c.home).unwrap();
         assert!(c.home.exists(), "it is in use");
         drop(first);
+        unlocked(&c.home);
         settle(&c.home).unwrap();
         assert!(lock(&c.home).unwrap().is_none(), "it is gone");
     }
@@ -1406,7 +1586,7 @@ mod tests {
             (0..random.below(5)).for_each(|_| random.change(&mut agent));
             (0..random.below(6)).for_each(|_| random.change(&mut user));
             make(&work, &before);
-            copy(&work, &home).unwrap();
+            copy(&work, &home, &BTreeSet::new()).unwrap();
             let look = |dir: &Path| tree::look(dir, false, None).tree;
             let old = look(&work);
             begin(&home, &work, &old).unwrap();
@@ -1467,12 +1647,26 @@ mod tests {
         let c = case();
         let to = c.home.with_file_name("2.files");
         std::fs::set_permissions(c.work.join("tool"), Permissions::from_mode(0o4755)).unwrap();
-        assert!(copy(&c.work, &to).unwrap_err().contains("/tool: a setuid"));
+        assert!(copy(&c.work, &to, &BTreeSet::new())
+            .unwrap_err()
+            .contains("/tool: a setuid"));
         settle(&to).unwrap();
         assert!(!to.exists());
         std::fs::remove_file(c.work.join("tool")).unwrap();
+        let secret = c.home.with_file_name("secret");
+        std::fs::write(&secret, "x").unwrap();
+        std::fs::hard_link(&secret, c.work.join("tool")).unwrap();
+        copy(&c.work, &to, &BTreeSet::new()).unwrap();
+        remove(&to).unwrap();
+        let is = secret.metadata().unwrap();
+        let why = copy(&c.work, &to, &[(is.dev(), is.ino())].into()).unwrap_err();
+        assert!(why.contains("/tool: a hard link to a file"), "{why}");
+        remove(&to).unwrap();
+        std::fs::remove_file(c.work.join("tool")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(c.work.join("s")).unwrap();
-        assert!(copy(&c.work, &to).unwrap_err().contains("/s: a socket"));
+        assert!(copy(&c.work, &to, &BTreeSet::new())
+            .unwrap_err()
+            .contains("/s: a socket"));
     }
 
     #[test]
@@ -1480,6 +1674,7 @@ mod tests {
         for (name, want) in [
             ("/.git/hooks/pre-commit", true),
             ("/.git/config", true),
+            ("/.git/commondir", true),
             ("/sub/.git", true),
             ("/sub/.git/modules/x/config", true),
             ("/.git/objects/ab/cd", false),

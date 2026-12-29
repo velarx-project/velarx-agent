@@ -176,7 +176,12 @@ impl Git<'_> {
             Some(&entry[tab + 1..])
         });
         let full = names.filter(|name| {
-            let path = self.copy.join(OsStr::from_bytes(name));
+            let name = Path::new(OsStr::from_bytes(name));
+            let link = |dir: &Path| self.copy.join(dir).is_symlink();
+            if name.ancestors().skip(1).any(link) {
+                return true;
+            }
+            let path = self.copy.join(name);
             // (nothing, or an empty directory and no link to one, is what a clone has)
             match path.symlink_metadata() {
                 Ok(m) if m.is_dir() => {
@@ -517,6 +522,21 @@ mod tests {
         std::fs::remove_file(c.copy().join("sub")).unwrap();
         std::os::unix::fs::symlink("nowhere", c.copy().join("sub")).unwrap();
         assert_eq!(c.differing(&commit).unwrap(), ["sub"]);
+    }
+
+    #[test]
+    fn a_submodule_is_not_looked_for_through_a_link() {
+        let c = Case::new();
+        let entry = format!("160000,{},in/sub", c.old);
+        let add = ["update-index", "--add", "--cacheinfo", &entry];
+        git(&c.copy(), &add, "");
+        c.write(".gitignore", "built\nin\n");
+        git(&c.copy(), &["add", ".gitignore"], "");
+        git(&c.copy(), &["commit", "-q", "-m", "sub"], "");
+        let commit = c.push_what_is_there();
+        assert_eq!(c.differing(&commit).unwrap(), [""; 0]);
+        std::os::unix::fs::symlink(c.dir.path(), c.copy().join("in")).unwrap();
+        assert_eq!(c.differing(&commit).unwrap(), ["in/sub"]);
     }
 
     #[test]

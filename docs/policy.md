@@ -54,10 +54,11 @@ a `?` at the end lets a query through.  What no rule allows is refused.  A
 service gets a few request headers; `headers` names more.  `timeout` is how
 many seconds an answer may take to begin (300).
 
-The end of an answer of a service with a secret, as long as the secret is, comes
+When a service has a secret, the end of each answer, as long as the secret is, comes
 only with what follows it or when the answer ends: until then it could be the
 start of the secret.  A protocol that waits for a reply to one event of a stream
-that stays open does not work over such a service.
+that stays open does not work then.  No answer passes that has the secret of any
+service in it, or that is compressed although the call asks for one that is not.
 
 In the sandbox a service is at `$VELARX_AGENT_URL/NAME/`.  `git` finds the
 services by their own addresses (`git clone https://github.com/me/project.git`
@@ -128,7 +129,8 @@ add`) has its `.git` elsewhere, so git does not work in the copy; use a clone.
 `keep` sends what the agent sent, in order, and stops at the first that the
 server refuses, as it does when the branch has changed since.  Of two pushes that
 change a ref from the same commit only the later is sent, when it changes all
-the refs of the other.  `discard` undoes
+the refs of the other.  When the other has options (`git push -o`) that the later
+has not, `keep` sends nothing until you name one of them.  `discard` undoes
 nothing: a push that went through at once, and what it started on the server,
 stays; the end of the run names what was sent, and what may have been.  What waits is in `ID.held` beside the
 receipts, without the secret, up to 256 MiB for a run.

@@ -46,6 +46,17 @@ pub enum Wall {
 fn gvisor() -> Wall {
     Wall::Gvisor
 }
+/// Whether `text` is a size as systemd takes it: a number, and K, M, G, T, or % up to
+/// 100.
+/// (It takes `infinity` too, which is no limit.)
+pub fn is_size(text: &str) -> bool {
+    let n = text.strip_suffix(|c: char| "KMGTkmgt%".contains(c));
+    let n = n.unwrap_or(text);
+    n.starts_with(|c: char| c.is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && (n.parse::<f64>()).is_ok_and(|n| n > 0.0 && (n <= 100.0 || !text.ends_with('%')))
+}
+
 fn memory() -> String {
     "1g".into()
 }
@@ -246,6 +257,18 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    #[test]
+    fn a_limit_is_a_size() {
+        for good in ["1g", "256M", "1073741824", "1.5G", "50%", "100%"] {
+            assert!(is_size(good), "{good}");
+        }
+        for bad in [
+            "", "200%", "infinity", "0", "g", "1 g", "1gb", "-1g", "1e3", "1g\n", "NaN",
+        ] {
+            assert!(!is_size(bad), "{bad}");
+        }
     }
 
     fn service(upstream: &str, allow: &[&str]) -> Service {
