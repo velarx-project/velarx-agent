@@ -496,15 +496,16 @@ refused () {
 
 @test "a sandbox ends when its run and the broker are both killed" {
     local w p first broker; w=$(workspace); p=$(copied "$w")
-    "${AGENT[@]}" "$p" -- sh -c 'echo x > made; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 613' > "$WORKDIR/first.log" 2>&1 3>&- &
+    # (.$$: of this run of the tests, another may be at work)
+    "${AGENT[@]}" "$p" -- sh -c 'echo x > made; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 613.'$$ > "$WORKDIR/first.log" 2>&1 3>&- &
     first=$!
     timeout 60 cat "$WORKDIR/here" > /dev/null || e2e_die "the run does not start: $(cat "$WORKDIR/first.log")"
     broker=$(pgrep -f "^$BIN/velarx-agent serve") || e2e_die "no broker"
-    local agent dir; agent=$(pgrep -fx "sleep 613") || e2e_die "no agent"
+    local agent dir; agent=$(pgrep -fx "sleep 613.$$") || e2e_die "no agent"
     dir=$(grep -l "$BIN/" "$REAL_RUNTIME_DIR"/velarx-agent/*/ask.json) || e2e_die "no directory of the run"
     kill -KILL "$first" "$broker"
     timeout 20 tail --pid="$agent" -f /dev/null
-    check "the agent ends by itself" "" "$(pgrep -fx "sleep 613")"
+    check "the agent ends by itself" "" "$(pgrep -fx "sleep 613.$$")"
     waiting held
     check_match "the files wait" "$w.: 1 new" "$output"
     check_match "and nobody says how the agent ended" "no receipt: how the agent ended is not known" "$output"
@@ -531,7 +532,7 @@ refused () {
 
 @test "a broker that hangs is killed, and the sandbox with it" {
     local w p first broker; w=$(workspace); p=$(policy "$w")
-    "${AGENT[@]}" "$p" -- sh -c 'cp /bin/true su; chmod 6755 su; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 611' > "$WORKDIR/first.log" 2>&1 3>&- &
+    "${AGENT[@]}" "$p" -- sh -c 'cp /bin/true su; chmod 6755 su; curl -s $VELARX_AGENT_URL/api/issue/here; sleep 611.'$$ > "$WORKDIR/first.log" 2>&1 3>&- &
     first=$!
     timeout 60 cat "$WORKDIR/here" > /dev/null || e2e_die "the run does not start: $(cat "$WORKDIR/first.log")"
     broker=$(pgrep -f "^$BIN/velarx-agent serve") || e2e_die "no broker"
@@ -541,7 +542,7 @@ refused () {
     check "it fails" 125 "$?"
     check_match "and says why" "the broker ended: the sandbox is stopped, no receipt" "$(cat "$WORKDIR/first.log")"
     check "no sandbox is left" "" "$("$BIN/velarx" --root "$XDG_DATA_HOME/velarx" --runroot "$WORKDIR/run/velarx" ps -aq)"
-    check "and no process of it" "" "$(pgrep -fx "sleep 611")"
+    check "and no process of it" "" "$(pgrep -fx "sleep 611.$$")"
     check "the setuid bit is gone" 755 "$(stat -c %a "$w/su")"
     agent "$p" true
     check "the next run starts" 0 "$status"
@@ -549,7 +550,7 @@ refused () {
 
 @test "without its broker a run ends before another begins" {
     local w p first broker dirs; w=$(workspace); p=$(policy "$w")
-    "${AGENT[@]}" "$p" -- sh -c 'curl -s $VELARX_AGENT_URL/api/issue/here; sleep 612' > "$WORKDIR/first.log" 2>&1 3>&- &
+    "${AGENT[@]}" "$p" -- sh -c 'curl -s $VELARX_AGENT_URL/api/issue/here; sleep 612.'$$ > "$WORKDIR/first.log" 2>&1 3>&- &
     first=$!
     timeout 60 cat "$WORKDIR/here" > /dev/null || e2e_die "the run does not start: $(cat "$WORKDIR/first.log")"
     broker=$(pgrep -f "^$BIN/velarx-agent serve") || e2e_die "no broker"
@@ -560,7 +561,7 @@ refused () {
     run timeout 3 "${AGENT[@]}" "$p" -- true
     check "another waits for it" 124 "$status"
     check "and leaves nothing when it is stopped" "$dirs" "$(ls -d "$REAL_RUNTIME_DIR"/velarx-agent/*/)"
-    check "whose sandbox ended with the broker" "" "$(pgrep -fx "sleep 612")"
+    check "whose sandbox ended with the broker" "" "$(pgrep -fx "sleep 612.$$")"
     kill -CONT "$first"
     agent "$p" true
     check "then it starts" 0 "$status"

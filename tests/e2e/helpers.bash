@@ -61,7 +61,7 @@ e2e_teardown_file () {
     sc unshare rm -rf "$XDG_DATA_HOME/velarx" > /dev/null 2>&1
     pkill -f -- "--pause $WORKDIR/run/"
     chmod -R u+rwX "$WORKDIR" 2> /dev/null
-    rm -rf "$WORKDIR" "${REAL_RUNTIME_DIR:?}"
+    rm -rf "$WORKDIR" ${REAL_RUNTIME_DIR:+"$REAL_RUNTIME_DIR"}
 }
 
 check () {
