@@ -45,7 +45,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: ${{ github.event_name == 'schedule' }}
         run: make velarx-main
-      - run: make fmt-check clippy test build
+      - run: make fmt-check clippy rustdoc-check test build
 
   # the oldest Rust that Cargo.toml promises
   rust-version:
@@ -127,7 +127,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: make check-spdx
+      - run: make check-spdx check-docs
       - if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

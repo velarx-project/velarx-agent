@@ -8,7 +8,7 @@ MUSL = $(shell rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1-unknown-linux-musl/p
 # Where velarx, velarx-dir and velarx-monitor are, for the end to end tests.
 VELARX_BINDIR ?= /usr/bin
 
-.PHONY: all build test test-e2e clippy fmt fmt-check audit check-dco check-spdx velarx-main install help
+.PHONY: all build test test-e2e clippy fmt fmt-check audit check-docs check-dco check-spdx rustdoc-check velarx-main install help
 all: build
 
 build: ## velarx-agent and its relay (rustup target add MACHINE-unknown-linux-musl)
@@ -34,11 +34,17 @@ fmt-check:
 audit: ## the licenses, the sources and the advisories (cargo-deny)
 	$(CARGO) deny check
 
+rustdoc-check: ## the documentation of the code; a broken link is an error
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --document-private-items $(CARGOFLAGS)
+
+check-docs: ## the documents name only files, headings and targets that are there
+	tests/check-docs.py
+
 check-dco: ## each commit after BASE is signed off
 	tests/check-dco.sh $(BASE)
 
 check-spdx: ## each file has its license line
-	@files=$$(git grep -L 'SPDX-License-Identifier: Apache-2.0' -- . ':!LICENSE' ':!NOTICE' ':!Cargo.lock' ':!.gitignore'); \
+	@files=$$(git grep -L 'SPDX-License-Identifier: Apache-2.0' -- . ':!LICENSE' ':!NOTICE' ':!Cargo.lock' ':!*.gitignore'); \
 	[ $$? -le 1 ] && [ -z "$$files" ] || { echo "no license line: $$files" >&2; exit 1; }
 
 velarx-main: ## use velarx's main instead of the commit in Cargo.toml

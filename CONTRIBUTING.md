@@ -3,6 +3,7 @@
 
 ```sh
 make fmt-check clippy test
+make rustdoc-check check-docs
 make test-e2e VELARX_BINDIR=DIR   # DIR has velarx, velarx-dir and velarx-monitor
 ```
 
