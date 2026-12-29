@@ -7,9 +7,8 @@ velarx-agent runs a coding agent in a sandbox on your own Linux machine.  The
 agent gets a copy of your project, not your keys.  What it changed waits until you
 say yes, and so does a push to any branch that you did not give it.
 
-> **Experimental.**  There is no release and no outside user that we know of, nobody
-> outside of the project has reviewed its security, and the policy and the receipt
-> may still change.
+velarx-agent is experimental software: the policy and the receipt may still change
+between versions.
 
 ## The problem
 
