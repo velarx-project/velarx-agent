@@ -7,6 +7,7 @@ TARGETDIR = $(or $(CARGO_TARGET_DIR),target)
 MUSL = $(shell rustc -vV | sed -n 's/^host: \([^-]*\)-.*/\1-unknown-linux-musl/p')
 # Where velarx, velarx-dir and velarx-monitor are, for the end to end tests.
 VELARX_BINDIR ?= /usr/bin
+HOST = $(shell rustc --print host-tuple)
 # The targets of `make fuzz`, and the seconds of each.
 FUZZ ?= push answer secret policy
 FUZZ_TIME ?= 60
@@ -40,9 +41,10 @@ audit: ## the licenses, the sources and the advisories (cargo-deny)
 rustdoc-check: ## the documentation of the code; a broken link is an error
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --document-private-items $(CARGOFLAGS)
 
-# (`-s none`: this is safe Rust, a panic is what there is to find)
+# (`-s none`: this is safe Rust, a panic is what there is to find.  A cargo-fuzz that
+# was built for musl would build for that too)
 fuzz: ## new inputs for what reads those of others (cargo-fuzz; FUZZ=push FUZZ_TIME=60)
-	for t in $(FUZZ); do RUSTC_BOOTSTRAP=1 $(CARGO) fuzz run -s none $$t -- -max_total_time=$(FUZZ_TIME) || exit 1; done
+	for t in $(FUZZ); do RUSTC_BOOTSTRAP=1 $(CARGO) fuzz run -s none --target $(HOST) $$t -- -max_total_time=$(FUZZ_TIME) || exit 1; done
 
 check-docs: ## the documents name only files, headings and targets that are there
 	tests/check-docs.py
