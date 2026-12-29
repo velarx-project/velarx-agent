@@ -647,6 +647,7 @@ refused () {
         waiting keep "$id"
         check "$case: keep does it" 0 "$status"
         check "$case: and says it too, first" "$main" "$(sed -n 2p <<< "$output")"
+        check "$case: the files are those that waited" "$case-$([ $case = same ] && echo A || echo B)" "$(cat "$W/file")"
         check "$case: the server has what was pushed" "$case-A" "$(git -C "$WORKDIR/mix.git" show main:file)"
     done
     check "nothing else is left" "" "$(ls "$WORKDIR/state/velarx-agent" | grep "$id.files")"

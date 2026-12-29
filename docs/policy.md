@@ -107,8 +107,9 @@ refused.
 
 ```sh
 velarx-agent held         # what waits, and whether a push has the files that wait
-velarx-agent keep ID      # send the pushes of a run (ID/N: one of them)
-velarx-agent discard ID   # or forget them
+velarx-agent keep ID      # take the files of a run and send its pushes
+velarx-agent keep ID/N    # send only this push
+velarx-agent discard ID   # or forget them all
 ```
 
 A push has the files of its commit, and the agent may have gone on after it: what
