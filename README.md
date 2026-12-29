@@ -4,8 +4,9 @@
 **Let an AI agent work now.  Decide later what you accept.**
 
 velarx-agent runs a coding agent in a sandbox on your own Linux machine.  The
-agent gets a copy of your project, not your keys.  What it changed waits until you
-say yes, and so does a push to any branch that you did not give it.
+agent gets a copy of your project, and not the keys that you name in its policy.  By
+default what it changed waits until you say yes, and so does a push to any branch that
+you did not give it.
 
 velarx-agent is experimental software: the policy and the receipt may still change
 between versions.
@@ -137,12 +138,14 @@ gVisor's `runsc` (release-20261130.0 or later) unless the policy says
 and the development files of OpenSSL.
 
 ```sh
-rustup target add x86_64-unknown-linux-musl   # or aarch64
+rustup target add x86_64-unknown-linux-musl   # on ARM: aarch64-unknown-linux-musl
 make && sudo make install
 ```
 
-Copy [examples/github.toml](examples/github.toml), and put in your project, your image
-by its digest, the addresses and calls of your services, and your key files.
+Copy [examples/github.toml](examples/github.toml) to a place outside of your project, and
+set in it the path of the project, the image by its digest, the addresses and calls of
+your services, and the paths of your key files.  Keep those outside of the project too:
+a run is refused when the policy or a key file is in it.
 [docs/policy.md](docs/policy.md) explains each line, also for an image that cannot be
 verified.  Then:
 
