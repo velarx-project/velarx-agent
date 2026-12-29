@@ -23,7 +23,9 @@ def anchors(name):
 def wrong(name):
     text = open(name).read()
     prose = FENCE.sub("", text)
-    for link in re.findall(r"\]\(\s*<?([^)\s>]+)>?(?:\s+[^)]*)?\)", prose):
+    links = re.findall(r"\]\(\s*<?([^)\s>]+)>?(?:\s+[^)]*)?\)", prose)
+    links += re.findall(r"^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)", prose, re.M)
+    for link in links:
         path, _, anchor = link.partition("#")
         if re.match(r"[a-z]+:", link):
             continue
