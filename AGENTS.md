@@ -16,7 +16,6 @@ make test-e2e VELARX_BINDIR=DIR           # the whole, in real sandboxes
 make check-spdx check-dco BASE=origin/main
 ```
 
-Do not run the end to end tests twice at once for one user: the runs share a broker.
 
 ## Where things are
 

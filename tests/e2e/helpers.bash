@@ -13,7 +13,10 @@ e2e_setup_file () {
     set +e
     export E2E_DIR WORKDIR REAL_RUNTIME_DIR BIN
     WORKDIR=$(mktemp -d "${E2E_TMPDIR:-/var/tmp}/velarx-agent-e2e.XXXXXX")
-    REAL_RUNTIME_DIR=${XDG_RUNTIME_DIR:-}
+    # (a broker of its own, also when another run of the tests is at work: only the
+    # user manager is shared)
+    REAL_RUNTIME_DIR=$(mktemp -d "${XDG_RUNTIME_DIR:-/nowhere}/va.XXXXXX" 2> /dev/null)
+    [ -z "$REAL_RUNTIME_DIR" ] || ln -s "$XDG_RUNTIME_DIR"/{systemd,bus} "$REAL_RUNTIME_DIR/"
     BIN=$WORKDIR/bin
     export HOME=$WORKDIR/home XDG_RUNTIME_DIR=$WORKDIR/run
     export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/data
@@ -58,7 +61,7 @@ e2e_teardown_file () {
     sc unshare rm -rf "$XDG_DATA_HOME/velarx" > /dev/null 2>&1
     pkill -f -- "--pause $WORKDIR/run/"
     chmod -R u+rwX "$WORKDIR" 2> /dev/null
-    rm -rf "$WORKDIR"
+    rm -rf "$WORKDIR" "${REAL_RUNTIME_DIR:?}"
 }
 
 check () {
