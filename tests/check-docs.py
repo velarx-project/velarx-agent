@@ -9,7 +9,7 @@ import sys
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 FILES = subprocess.check_output(["git", "ls-files"], text=True).split("\n")[:-1]
-DIRS = {os.path.dirname(f) for f in FILES}
+DIRS = {"."} | {f[:i] for f in FILES for i, c in enumerate(f) if c == "/"}
 TARGETS = set(re.findall(r"^([a-z][a-z0-9-]*):", open("Makefile").read(), re.M))
 FENCE = re.compile(r"^```.*?^```$", re.M | re.S)
 OURS = re.compile(r"(?<![\w/.-])(?<!velarx's )(?:src|relay|docs|tests|examples|fuzz|man)/[\w./-]*")
@@ -23,7 +23,7 @@ def anchors(name):
 def wrong(name):
     text = open(name).read()
     prose = FENCE.sub("", text)
-    for link in re.findall(r"\]\(([^)\s]+)\)", prose):
+    for link in re.findall(r"\]\(\s*<?([^)\s>]+)>?(?:\s+[^)]*)?\)", prose):
         path, _, anchor = link.partition("#")
         if re.match(r"[a-z]+:", link):
             continue
