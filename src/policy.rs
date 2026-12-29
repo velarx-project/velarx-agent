@@ -164,6 +164,34 @@ impl Service {
     }
 }
 
+/// A policy, and after a NUL a method, a path and a ref: what passes can be read in one
+/// way only.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn fuzz(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let mut parts = text.split('\0');
+    let mut next = || parts.next().unwrap_or("");
+    let (policy, method, path, name) = (next(), next(), next(), next());
+    let Ok(policy) = toml::from_str::<Policy>(policy) else {
+        return;
+    };
+    for service in policy.services.iter().filter(|s| s.check().is_ok()) {
+        let odd = |s: &str| {
+            s.contains(['%', '\\', '?', '#', ' ']) || s.split('/').any(|p| p == ".." || p == ".")
+        };
+        if service.allows(method, path, false) {
+            assert!(path.starts_with('/') && !path.contains("//") && !odd(path));
+            assert!(service
+                .allow
+                .iter()
+                .any(|r| r.starts_with(&format!("{method} "))));
+        }
+        if service.pushes_to(name) {
+            assert!(name.starts_with("refs/heads/") && !odd(name) && !service.push.is_empty());
+        }
+    }
+}
+
 fn plain_path(path: &str) -> bool {
     path.starts_with('/')
         && path

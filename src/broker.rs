@@ -245,6 +245,55 @@ fn replaced(data: &[u8], links: &[(Vec<u8>, Vec<u8>)], keep: usize) -> (Vec<u8>,
     (out, data[at..].to_vec())
 }
 
+/// What goes on when `data` comes after `held`, and what is held then; nothing when
+/// the secret is in it.
+fn passed(
+    mut held: Vec<u8>,
+    data: &[u8],
+    secret: Option<&[u8]>,
+    links: &[(Vec<u8>, Vec<u8>)],
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    held.extend_from_slice(data);
+    if secret.is_some_and(|s| holds(&held, s)) {
+        return None;
+    }
+    let keep = kept_back(&held, secret, links);
+    Some(replaced(&held, links, keep))
+}
+
+/// An answer in pieces: the secret stops it, and else it is what it would be in one.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn fuzz_secret(data: &[u8]) {
+    let links = [
+        (b"https://f/".to_vec(), b"http://127.0.0.1:8080/f/".to_vec()),
+        (
+            b"https://f/i/".to_vec(),
+            b"http://127.0.0.1:8080/i/".to_vec(),
+        ),
+    ];
+    let whole = crate::fuzzing::pieces(data).collect::<Vec<_>>().concat();
+    // (without a secret less is held back)
+    for secret in [None, Some(b"tok-tik-tok".as_slice())] {
+        let is_in = |data: &[u8]| secret.is_some_and(|s| holds(data, s));
+        let (mut out, mut held) = (Vec::new(), Some(Vec::new()));
+        for piece in crate::fuzzing::pieces(data) {
+            held = passed(held.unwrap(), piece, secret, &links).map(|(part, rest)| {
+                out.extend(part);
+                rest
+            });
+            if held.is_none() {
+                break;
+            }
+        }
+        assert!(!is_in(&out), "the secret went out");
+        assert_eq!(held.is_none(), is_in(&whole));
+        if let Some(held) = held {
+            out.extend(replaced(&held, &links, 0).0);
+            assert_eq!(out, replaced(&whole, &links, 0).0);
+        }
+    }
+}
+
 fn holds(data: &[u8], secret: &[u8]) -> bool {
     data.windows(secret.len()).any(|w| w == secret)
 }
@@ -297,19 +346,17 @@ impl hyper::body::Body for Guard {
             let Ok(data) = frame.into_data() else {
                 continue;
             };
-            let mut all = std::mem::take(&mut self.held);
-            all.extend_from_slice(&data);
-            if self.secret.as_ref().is_some_and(|s| holds(&all, s)) {
+            let held = std::mem::take(&mut self.held);
+            let Some((out, held)) = passed(held, &data, self.secret.as_deref(), &self.links) else {
                 self.over = true;
                 self.sandbox
                     .log()
                     .end(self.call, "stopped: the answer had the secret in it".into());
                 return Poll::Ready(Some(Err("the answer had the secret in it".into())));
-            }
-            let keep = kept_back(&all, self.secret.as_deref(), &self.links);
-            (all, self.held) = replaced(&all, &self.links, keep);
-            if !all.is_empty() {
-                return Poll::Ready(Some(Ok(Frame::data(all.into()))));
+            };
+            self.held = held;
+            if !out.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(out.into()))));
             }
         }
         Poll::Ready(None)

@@ -16,6 +16,7 @@ make test-e2e VELARX_BINDIR=DIR           # the whole, in real sandboxes
 make check-spdx check-dco BASE=origin/main
 ```
 
+`make fuzz FUZZ=push` gives new inputs to one of the targets of `src/fuzzing.rs`.
 
 ## Where things are
 
@@ -32,6 +33,7 @@ make check-spdx check-dco BASE=origin/main
 | `src/place.rs` | where a path really is |
 | `src/receipt.rs` | the signed record |
 | `relay/` | a small program in the sandbox, not trusted |
+| `src/fuzzing.rs`, `fuzz/` | what has to be true for any input, and the seeds |
 | `tests/e2e/` | agents that try to get around all of it |
 
 ## What must stay true

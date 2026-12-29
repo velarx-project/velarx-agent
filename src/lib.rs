@@ -9,6 +9,8 @@ use std::path::Path;
 pub mod broker;
 pub mod compare;
 pub mod files;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod place;
 pub mod policy;
 pub mod push;

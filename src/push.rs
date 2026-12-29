@@ -567,6 +567,71 @@ fn accepted(answer: &[u8], push: &Waiting) -> Res<()> {
     Err(format!("the server refused {refused:?} ({why:?}){taken}"))
 }
 
+#[cfg(any(test, feature = "fuzzing"))]
+fn fuzz_service() -> Service {
+    toml::from_str("name = 'g'\nupstream = 'https://h'\nallow = []\npush = ['agent/**', 'fix']")
+        .unwrap()
+}
+
+#[cfg(any(test, feature = "fuzzing"))]
+fn fuzz_waiting(changes: Vec<Change>, side_band: bool) -> Waiting {
+    Waiting {
+        service: fuzz_service(),
+        uri: String::new(),
+        headers: Vec::new(),
+        changes,
+        side_band,
+        sha256: String::new(),
+    }
+}
+
+/// The start of a push in pieces: it is read as in one, only branches of the agent
+/// pass, and git does not read the answer of one that waits as a success.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn fuzz_push(data: &[u8]) {
+    let whole = crate::fuzzing::pieces(data).collect::<Vec<_>>().concat();
+    let mut one = List::default();
+    let done = one.more(&whole);
+    let mut list = List::default();
+    let mut parts = Ok(false);
+    for piece in crate::fuzzing::pieces(data) {
+        parts = list.more(piece);
+        if parts != Ok(false) {
+            break;
+        }
+    }
+    assert_eq!(parts, done);
+    if done != Ok(true) {
+        return;
+    }
+    assert_eq!((list.at, &list.changes), (one.at, &one.changes));
+    let agents = |c: &Change| c.name == "refs/heads/fix" || c.name.starts_with("refs/heads/agent/");
+    assert!(!list.passes(&fuzz_service()) || list.changes.iter().all(agents));
+    if let Some(answer) = list.answer().filter(|_| !list.changes.is_empty()) {
+        let push = fuzz_waiting(list.changes.clone(), list.can("side-band-64k"));
+        let why = accepted(&answer, &push).unwrap_err();
+        assert!(why.contains(WAITS), "{why}");
+    }
+}
+
+/// The answer of a server to a push: it took it only when it says so.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn fuzz_answer(data: &[u8]) {
+    let (side_band, data) = data
+        .split_first()
+        .map_or((false, data), |(b, d)| (*b == 1, d));
+    let change = Change {
+        name: "refs/heads/main".into(),
+        old: "1".repeat(40),
+        new: "2".repeat(40),
+    };
+    if accepted(data, &fuzz_waiting(vec![change], side_band)).is_ok() {
+        // (a band can cut the words in pieces)
+        let says = |words: &[u8]| data.windows(words.len()).any(|w| w == words);
+        assert!(side_band || says(b"unpack ok") && says(b"ok refs/heads/main"));
+    }
+}
+
 async fn send(push: &Waiting, body: Vec<u8>) -> Res<()> {
     if hex::encode(Sha256::digest(&body)) != push.sha256 {
         return Err("it is not what the agent sent: discard it".into());

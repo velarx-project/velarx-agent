@@ -102,6 +102,29 @@ jobs:
           path: /home/runner/velarx.tar
           key: ${{ steps.velarx.outputs.cache-primary-key }}
 
+  # new inputs for what reads the bytes of an agent; longer at night
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-fuzz@0.13.2
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: make fuzz
+        env:
+          FUZZ_TIME: ${{ github.event_name == 'schedule' && '300' || '20' }}
+
   deny:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -151,7 +174,7 @@ jobs:
   total-success:
     name: total-success
     if: ${{ always() }}
-    needs: [check, rust-version, e2e, deny, sources, workflows]
+    needs: [check, rust-version, e2e, fuzz, deny, sources, workflows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

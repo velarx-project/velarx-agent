@@ -12,6 +12,10 @@ manager.  CI runs them in a Fedora virtual machine.  On one of your own, `tests/
 setup` installs what they need (with sudo), `tests/ci-e2e.sh velarx` builds
 velarx, and `tests/ci-e2e.sh test` runs them.
 
+`make fuzz` (cargo-fuzz and a C++ compiler) gives new inputs to what reads the
+bytes of an agent, of a server or of a policy.  An input that breaks something goes to
+fuzz/corpus with a name: the unit tests try it again.
+
 `total-success` is the check that has to pass.  Every night CI also runs with
 velarx's main, to see early what a new velarx breaks.
 
