@@ -614,6 +614,22 @@ pub fn fuzz_push(data: &[u8]) {
     }
 }
 
+/// What is in the band of the report, which can cut its words in pieces.
+#[cfg(any(test, feature = "fuzzing"))]
+fn first_band(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some((size, _)) = data.split_first_chunk::<4>() {
+        let size = std::str::from_utf8(size).ok();
+        let size = size.and_then(|s| usize::from_str_radix(s, 16).ok());
+        let Some(packet) = size.filter(|s| *s > 4).and_then(|s| data.get(4..s)) else {
+            break;
+        };
+        out.extend(packet.strip_prefix(b"\x01").unwrap_or_default());
+        data = &data[4 + packet.len()..];
+    }
+    out
+}
+
 /// The answer of a server to a push: it took it only when it says so.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn fuzz_answer(data: &[u8]) {
@@ -626,9 +642,13 @@ pub fn fuzz_answer(data: &[u8]) {
         new: "2".repeat(40),
     };
     if accepted(data, &fuzz_waiting(vec![change], side_band)).is_ok() {
-        // (a band can cut the words in pieces)
-        let says = |words: &[u8]| data.windows(words.len()).any(|w| w == words);
-        assert!(side_band || says(b"unpack ok") && says(b"ok refs/heads/main"));
+        let report = if side_band {
+            first_band(data)
+        } else {
+            data.to_vec()
+        };
+        let says = |words: &[u8]| report.windows(words.len()).any(|w| w == words);
+        assert!(says(b"unpack ok") && says(b"ok refs/heads/main"));
     }
 }
 
