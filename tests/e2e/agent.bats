@@ -241,7 +241,8 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
 @test "a push to a branch of the agent goes through, another waits for the user" {
     repository one
     local old id; old=$(at one heads/main)
-    agent "$P" sh -c 'export HOME=/tmp
+    # (in one stream: two of a sandbox can mix their lines)
+    agent "$P" sh -c 'export HOME=/tmp; exec 2>&1
         git push origin HEAD:agent/a; echo own $?
         git push origin HEAD:main; echo main $?
         git push origin HEAD:refs/heads/agent/b HEAD:refs/tags/v1; echo both $?
@@ -283,7 +284,7 @@ waiting () { run env "${ENV[@]}" "$BIN/velarx-agent" "$@"; }
     id=$(receipt 'r["id"]')
     waiting held
     check "three wait" 3 "$(grep -c "^$id/" <<< "$output")"
-    waiting discard "$(sed -n 's/ .*v1.*//p' <<< "$output")"
+    waiting discard "$(sed -n "s#^\($id/[0-9]*\) .*v1.*#\1#p" <<< "$output")"
     check_match "one is discarded" "discarded .*refs/tags/v1\"" "$output"
     waiting keep "$id"
     check_match "of the others the later has the first in it" "replaced by it" "$output"
